@@ -1,0 +1,443 @@
+package io.github.foxshelby.transferdb.export;
+
+import io.github.foxshelby.transferdb.config.DataOptions;
+import io.github.foxshelby.transferdb.config.DdlOptions;
+import io.github.foxshelby.transferdb.config.ExportRequest;
+import io.github.foxshelby.transferdb.config.OutputOptions;
+import io.github.foxshelby.transferdb.config.TableRequest;
+import io.github.foxshelby.transferdb.dialect.Dialect;
+import io.github.foxshelby.transferdb.dialect.Dialects;
+import io.github.foxshelby.transferdb.meta.ColumnMeta;
+import io.github.foxshelby.transferdb.meta.TableMeta;
+import io.github.foxshelby.transferdb.source.MySqlSource;
+import io.github.foxshelby.transferdb.source.RowIterator;
+import io.github.foxshelby.transferdb.util.Naming;
+
+import java.io.BufferedWriter;
+import java.io.IOException;
+import java.io.InputStream;
+import java.io.OutputStream;
+import java.io.OutputStreamWriter;
+import java.io.StringWriter;
+import java.io.Writer;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.nio.file.Paths;
+import java.security.MessageDigest;
+import java.security.NoSuchAlgorithmException;
+import java.sql.SQLException;
+import java.time.LocalDateTime;
+import java.time.format.DateTimeFormatter;
+import java.util.ArrayList;
+import java.util.HexFormat;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Locale;
+import java.util.Map;
+import java.util.zip.GZIPOutputStream;
+
+/** Orchestrates metadata reading, DDL generation and data streaming for one export request. */
+public final class ExportService {
+
+    private static final DateTimeFormatter FILE_TIMESTAMP = DateTimeFormatter.ofPattern("yyyyMMdd-HHmmss");
+
+    public ExportResult export(ExportRequest request) {
+        return export(request, null);
+    }
+
+    public ExportResult export(ExportRequest request, ProgressListener listener) {
+        ExportRequest req = normalize(request);
+        Dialect dialect = Dialects.get(req.dialect);
+        ExportResult result = new ExportResult();
+        result.dialect = dialect.id();
+        result.database = req.source.database;
+        long started = System.currentTimeMillis();
+        try (MySqlSource source = new MySqlSource(req.source)) {
+            try {
+                source.ping();
+            } catch (SQLException e) {
+                throw new ExportException("无法连接 MySQL (" + describe(req) + "): " + e.getMessage(), e);
+            }
+            List<TableRequest> requests = resolveTables(source, req);
+            Map<String, TableMeta> metas = loadMetadata(source, requests);
+            String schema = schema(req);
+            result.tables = requests.size();
+            if (req.output.preview) {
+                writePreview(req, dialect, source, requests, metas, schema, result, listener);
+            } else if (req.output.perTable) {
+                writePerTable(req, dialect, source, requests, metas, schema, result, listener);
+            } else {
+                writeSingleFile(req, dialect, source, requests, metas, schema, result, listener);
+            }
+            result.durationMs = System.currentTimeMillis() - started;
+            return result;
+        } catch (SQLException e) {
+            throw new ExportException("读取 MySQL 数据失败: " + e.getMessage(), e);
+        } catch (IOException e) {
+            throw new ExportException("写入导出文件失败: " + e.getMessage(), e);
+        } finally {
+            result.durationMs = System.currentTimeMillis() - started;
+        }
+    }
+
+    private void writeSingleFile(ExportRequest req, Dialect dialect, MySqlSource source,
+                                 List<TableRequest> requests, Map<String, TableMeta> metas, String schema,
+                                 ExportResult result, ProgressListener listener) throws IOException, SQLException {
+        Path file = outputFile(req, null);
+        Files.createDirectories(file.toAbsolutePath().getParent());
+        long statementCount;
+        try (OutputStream stream = openStream(file);
+             Writer writer = new BufferedWriter(new OutputStreamWriter(stream, StandardCharsets.UTF_8))) {
+            SqlScriptWriter sql = new SqlScriptWriter(writer);
+            header(sql, req, dialect, schema, requests.size());
+            preamble(sql, dialect, req);
+            writeDdl(sql, req, dialect, requests, metas, schema);
+            writeData(sql, req, dialect, source, requests, metas, schema, result, listener, Long.MAX_VALUE);
+            postamble(sql, dialect, req);
+            footer(sql, requests.size(), result.rows, sql.statements());
+            sql.flush();
+            statementCount = sql.statements();
+        }
+        result.files.add(file.toString());
+        result.bytes = Files.size(file);
+        result.statements = statementCount;
+        result.sha256 = sha256(file);
+        result.fileSha256.put(file.toString(), result.sha256);
+    }
+
+    private void writePerTable(ExportRequest req, Dialect dialect, MySqlSource source,
+                               List<TableRequest> requests, Map<String, TableMeta> metas, String schema,
+                               ExportResult result, ProgressListener listener) throws IOException, SQLException {
+        for (TableRequest tableRequest : requests) {
+            TableMeta meta = metas.get(tableRequest.name);
+            Path file = outputFile(req, Naming.fileSafe(meta.name));
+            Files.createDirectories(file.toAbsolutePath().getParent());
+            try (OutputStream stream = openStream(file);
+                 Writer writer = new BufferedWriter(new OutputStreamWriter(stream, StandardCharsets.UTF_8))) {
+                SqlScriptWriter sql = new SqlScriptWriter(writer);
+                long rowsBefore = result.rows;
+                long statementsBefore = sql.statements();
+                header(sql, req, dialect, schema, 1);
+                preamble(sql, dialect, req);
+                writeDdl(sql, req, dialect, List.of(tableRequest), metas, schema);
+                writeData(sql, req, dialect, source, List.of(tableRequest), metas, schema, result, listener,
+                        Long.MAX_VALUE);
+                postamble(sql, dialect, req);
+                footer(sql, 1, result.rows - rowsBefore, sql.statements() - statementsBefore);
+                sql.flush();
+                result.statements += sql.statements();
+            }
+            result.files.add(file.toString());
+            result.bytes += Files.size(file);
+            result.fileSha256.put(file.toString(), sha256(file));
+        }
+    }
+
+    private void writePreview(ExportRequest req, Dialect dialect, MySqlSource source,
+                              List<TableRequest> requests, Map<String, TableMeta> metas, String schema,
+                              ExportResult result, ProgressListener listener) throws IOException, SQLException {
+        StringWriter buffer = new StringWriter();
+        SqlScriptWriter sql = new SqlScriptWriter(buffer);
+        header(sql, req, dialect, schema, requests.size());
+        preamble(sql, dialect, req);
+        writeDdl(sql, req, dialect, requests, metas, schema);
+        long cap = Math.max(1, req.output.previewLines);
+        writeData(sql, req, dialect, source, requests, metas, schema, result, listener, cap);
+        postamble(sql, dialect, req);
+        footer(sql, requests.size(), result.rows, sql.statements());
+        sql.flush();
+        String text = buffer.toString();
+        String[] lines = text.split("\n", -1);
+        if (lines.length > req.output.previewLines) {
+            StringBuilder truncated = new StringBuilder();
+            for (int i = 0; i < req.output.previewLines; i++) {
+                truncated.append(lines[i]).append('\n');
+            }
+            truncated.append("-- ... 预览已截断，共 ").append(lines.length).append(" 行\n");
+            text = truncated.toString();
+            result.truncated = true;
+        }
+        result.preview = true;
+        result.previewText = text;
+        result.bytes = text.getBytes(StandardCharsets.UTF_8).length;
+        result.statements = sql.statements();
+    }
+
+    private void writeDdl(SqlScriptWriter sql, ExportRequest req, Dialect dialect,
+                          List<TableRequest> requests, Map<String, TableMeta> metas, String schema) throws IOException {
+        if (!req.includeDdl) {
+            return;
+        }
+        if (req.ddl.createSchema) {
+            String statement = dialect.createSchema(schema);
+            if (statement != null && !statement.isBlank()) {
+                sql.statement(statement);
+            }
+        }
+        List<String> foreignKeys = new ArrayList<>();
+        for (TableRequest tableRequest : requests) {
+            TableMeta meta = metas.get(tableRequest.name);
+            DdlGenerator.DdlScript script = DdlGenerator.generate(meta, schema, dialect, req);
+            for (String statement : script.statements()) {
+                sql.statement(statement);
+            }
+            foreignKeys.addAll(script.foreignKeys());
+        }
+        for (String statement : foreignKeys) {
+            sql.statement(statement);
+        }
+    }
+
+    private void writeData(SqlScriptWriter sql, ExportRequest req, Dialect dialect, MySqlSource source,
+                           List<TableRequest> requests, Map<String, TableMeta> metas, String schema,
+                           ExportResult result, ProgressListener listener, long rowCap) throws IOException, SQLException {
+        if (!req.includeData) {
+            return;
+        }
+        DataOptions data = req.data;
+        boolean transaction = data.transaction && dialect.supportsTransaction();
+        if (transaction) {
+            String begin = dialect.beginTransaction();
+            if (begin != null && !begin.isBlank()) {
+                sql.statement(begin);
+            }
+        }
+        if (data.disableForeignKeys) {
+            for (TableRequest tableRequest : requests) {
+                String off = dialect.disableForeignKeyChecks(dialect.qualify(schema, tableRequest.name));
+                if (off != null && !off.isBlank()) {
+                    sql.statement(off);
+                }
+            }
+        }
+        for (TableRequest tableRequest : requests) {
+            TableMeta meta = metas.get(tableRequest.name);
+            String qualified = dialect.qualify(schema, meta.name);
+            List<ColumnMeta> columns = source.selectColumns(meta, tableRequest);
+            if (columns.isEmpty()) {
+                continue;
+            }
+            boolean identityInsert = meta.hasAutoIncrement && dialect.supportsIdentityInsert()
+                    && columns.stream().anyMatch(ColumnMeta::isAutoIncrement);
+            if (identityInsert) {
+                sql.statement(dialect.identityInsertOn(qualified));
+            }
+            long cap = data.maxRowsPerTable == null ? rowCap : Math.min(rowCap, data.maxRowsPerTable);
+            try (RowIterator iterator = source.openRows(meta, schema, tableRequest)) {
+                long rows = DataGenerator.write(sql, iterator, meta, schema, dialect, req, cap, listener);
+                result.rows += rows;
+                if (data.verify && !req.output.preview) {
+                    validate(result, source, meta, schema, tableRequest, cap, rows);
+                }
+                if (listener != null) {
+                    listener.onProgress(meta.name, rows, sql.statements());
+                }
+            }
+            if (identityInsert) {
+                sql.statement(dialect.identityInsertOff(qualified));
+            }
+            if (listener != null) {
+                listener.onMessage("已导出表 " + meta.name);
+            }
+        }
+        if (data.disableForeignKeys) {
+            for (int i = requests.size() - 1; i >= 0; i--) {
+                String on = dialect.enableForeignKeyChecks(dialect.qualify(schema, requests.get(i).name));
+                if (on != null && !on.isBlank()) {
+                    sql.statement(on);
+                }
+            }
+        }
+        if (transaction) {
+            sql.statement(dialect.commitTransaction());
+        }
+    }
+
+    private void validate(ExportResult result, MySqlSource source, TableMeta meta, String schema,
+                          TableRequest tableRequest, long cap, long exportedRows) {
+        TableValidation validation = new TableValidation();
+        validation.table = meta.name;
+        validation.exportedRows = exportedRows;
+        try {
+            long total = source.countRows(meta, schema, tableRequest);
+            long offset = tableRequest.offset == null ? 0 : tableRequest.offset;
+            long expected = Math.max(0, total - offset);
+            if (tableRequest.limit != null) {
+                expected = Math.min(expected, tableRequest.limit);
+            }
+            if (cap != Long.MAX_VALUE) {
+                expected = Math.min(expected, cap);
+            }
+            validation.expectedRows = expected;
+            validation.matched = expected == exportedRows;
+        } catch (SQLException e) {
+            validation.error = e.getMessage();
+            validation.matched = true;
+        }
+        result.validations.add(validation);
+        if (!validation.error.isEmpty()) {
+            result.unverifiedTables++;
+        } else if (validation.matched) {
+            result.verifiedTables++;
+        } else {
+            result.mismatchedTables++;
+        }
+    }
+
+    private static String sha256(Path file) throws IOException {
+        try {
+            MessageDigest digest = MessageDigest.getInstance("SHA-256");
+            try (InputStream in = Files.newInputStream(file)) {
+                byte[] buffer = new byte[8192];
+                int read;
+                while ((read = in.read(buffer)) >= 0) {
+                    digest.update(buffer, 0, read);
+                }
+            }
+            return HexFormat.of().formatHex(digest.digest());
+        } catch (NoSuchAlgorithmException e) {
+            throw new IllegalStateException("JVM 不支持 SHA-256", e);
+        }
+    }
+
+    private void preamble(SqlScriptWriter sql, Dialect dialect, ExportRequest req) throws IOException {
+        String preamble = dialect.preamble(req);
+        if (preamble != null && !preamble.isBlank()) {
+            sql.raw(preamble.endsWith("\n") ? preamble : preamble + "\n");
+            sql.blank();
+        }
+    }
+
+    private void postamble(SqlScriptWriter sql, Dialect dialect, ExportRequest req) throws IOException {
+        String postamble = dialect.postamble(req);
+        if (postamble != null && !postamble.isBlank()) {
+            sql.raw(postamble.endsWith("\n") ? postamble : postamble + "\n");
+        }
+    }
+
+    private void header(SqlScriptWriter sql, ExportRequest req, Dialect dialect, String schema, int tables)
+            throws IOException {
+        sql.comment("------------------------------------------------------------");
+        sql.comment("TransferDB - MySQL 数据导出");
+        sql.comment("源数据库: " + req.source.database + " @ " + req.source.host + ":" + req.source.port);
+        sql.comment("目标方言: " + dialect.label() + " (" + dialect.id() + ")");
+        sql.comment("目标 Schema: " + schema);
+        sql.comment("表数量: " + tables);
+        sql.comment("导出时间: " + LocalDateTime.now().format(DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss")));
+        sql.comment("工具版本: 1.0.0");
+        sql.comment("------------------------------------------------------------");
+        sql.blank();
+    }
+
+    private void footer(SqlScriptWriter sql, int tables, long rows, long statements) throws IOException {
+        sql.blank();
+        sql.comment("导出完成: " + tables + " 张表, " + rows + " 行数据, " + statements + " 条语句");
+    }
+
+    private Path outputFile(ExportRequest req, String tableFragment) {
+        OutputOptions output = req.output;
+        Path directory = Paths.get(output.directory == null || output.directory.isBlank() ? "exports" : output.directory);
+        String name;
+        if (output.file != null && !output.file.isBlank()) {
+            name = output.file;
+        } else if (tableFragment != null) {
+            name = tableFragment + ".sql";
+        } else {
+            name = "transferdb-" + req.source.database + "-" + LocalDateTime.now().format(FILE_TIMESTAMP) + ".sql";
+        }
+        Path file = Paths.get(name);
+        boolean explicit = output.file != null && !output.file.isBlank();
+        if (!file.isAbsolute() && !explicit) {
+            file = directory.resolve(file);
+        }
+        if (output.gzip) {
+            file = file.resolveSibling(file.getFileName() + ".gz");
+        }
+        return file;
+    }
+
+    private OutputStream openStream(Path file) throws IOException {
+        OutputStream stream = Files.newOutputStream(file);
+        if (file.getFileName().toString().toLowerCase(Locale.ROOT).endsWith(".gz")) {
+            stream = new GZIPOutputStream(stream, 64 * 1024);
+        }
+        return stream;
+    }
+
+    private List<TableRequest> resolveTables(MySqlSource source, ExportRequest req) throws SQLException {
+        if (!req.exportAllTables()) {
+            List<TableRequest> tables = new ArrayList<>();
+            for (TableRequest table : req.tables) {
+                if (table != null && table.name != null && !table.name.isBlank()) {
+                    tables.add(table);
+                }
+            }
+            if (tables.isEmpty()) {
+                throw new ExportException("请至少指定一张表，或使用导出全部表");
+            }
+            return tables;
+        }
+        List<TableRequest> tables = new ArrayList<>();
+        for (String name : source.listTables(req.source.database)) {
+            TableRequest table = new TableRequest();
+            table.name = name;
+            tables.add(table);
+        }
+        if (tables.isEmpty()) {
+            throw new ExportException("数据库 " + req.source.database + " 中没有可导出的表");
+        }
+        return tables;
+    }
+
+    private Map<String, TableMeta> loadMetadata(MySqlSource source, List<TableRequest> requests) throws SQLException {
+        Map<String, TableMeta> metas = new LinkedHashMap<>();
+        for (TableRequest table : requests) {
+            if (metas.containsKey(table.name)) {
+                continue;
+            }
+            try {
+                metas.put(table.name, source.loadTable(source.database(), table.name));
+            } catch (SQLException e) {
+                throw new ExportException("读取表结构失败 " + table.name + ": " + e.getMessage(), e);
+            }
+        }
+        return metas;
+    }
+
+    private String schema(ExportRequest req) {
+        return req.ddl.schemaName == null || req.ddl.schemaName.isBlank()
+                ? req.source.database
+                : req.ddl.schemaName;
+    }
+
+    private String describe(ExportRequest req) {
+        return req.source.host + ":" + req.source.port + "/" + req.source.database + " as " + req.source.user;
+    }
+
+    private ExportRequest normalize(ExportRequest request) {
+        if (request == null) {
+            throw new ExportException("请求不能为空");
+        }
+        if (request.source == null) {
+            throw new ExportException("缺少 source 数据库连接信息");
+        }
+        if (request.ddl == null) {
+            request.ddl = new DdlOptions();
+        }
+        if (request.data == null) {
+            request.data = new DataOptions();
+        }
+        if (request.output == null) {
+            request.output = new OutputOptions();
+        }
+        if (request.tables == null) {
+            request.tables = new ArrayList<>();
+        }
+        if (request.dialect == null || request.dialect.isBlank()) {
+            request.dialect = Dialects.defaultId();
+        }
+        request.validate();
+        return request;
+    }
+}

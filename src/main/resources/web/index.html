@@ -1,0 +1,127 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>TransferDB · MySQL 数据导出</title>
+  <link rel="stylesheet" href="/style.css">
+</head>
+<body>
+<header class="topbar">
+  <div class="brand">
+    <div class="logo">⇄</div>
+    <div>
+      <h1>TransferDB</h1>
+      <p>把 MySQL 数据导出为多种数据库方言的 SQL</p>
+    </div>
+  </div>
+  <div class="badge" id="serverState">本地服务</div>
+</header>
+
+<main>
+  <section class="card">
+    <div class="card-head">
+      <h2>1 · 源数据库</h2>
+      <span class="hint">仅支持 MySQL / MariaDB</span>
+    </div>
+    <div class="grid">
+      <label>主机<input id="host" value="127.0.0.1" autocomplete="off"></label>
+      <label>端口<input id="port" type="number" value="3306" min="1" max="65535"></label>
+      <label>用户名<input id="user" value="root" autocomplete="off"></label>
+      <label>密码<input id="password" type="password" autocomplete="new-password"></label>
+      <label>数据库<input id="database" list="databaseList" placeholder="源数据库名" autocomplete="off"></label>
+      <label>附加参数<input id="params" placeholder="connectTimeout=10000" autocomplete="off"></label>
+    </div>
+    <datalist id="databaseList"></datalist>
+    <div class="row">
+      <button id="testBtn" class="secondary">测试连接</button>
+      <span id="connMsg" class="msg"></span>
+    </div>
+  </section>
+
+  <section class="card">
+    <div class="card-head">
+      <h2>2 · 目标方言</h2>
+      <span class="hint">生成的 SQL 语法与 DDL 将按此方言输出</span>
+    </div>
+    <div class="row">
+      <select id="dialect"></select>
+      <span id="dialectDesc" class="hint"></span>
+    </div>
+  </section>
+
+  <section class="card">
+    <div class="card-head">
+      <h2>3 · 表与过滤条件</h2>
+      <span class="hint">WHERE 直接拼进查询，请自行保证语法与安全</span>
+    </div>
+    <div class="row">
+      <button id="loadTablesBtn" class="secondary">加载表</button>
+      <label class="check"><input type="checkbox" id="allTables"> 导出全部表</label>
+      <span id="tableMsg" class="msg"></span>
+    </div>
+    <div id="tables" class="tables">
+      <div class="empty">先连接数据库并点击「加载表」</div>
+    </div>
+  </section>
+
+  <section class="card">
+    <div class="card-head">
+      <h2>4 · 导出选项</h2>
+    </div>
+    <div class="options">
+      <label class="check"><input type="checkbox" id="includeDdl" checked> 导出 DDL（建表语句）</label>
+      <label class="check"><input type="checkbox" id="includeData" checked> 导出数据（INSERT）</label>
+      <label class="check"><input type="checkbox" id="dropIfExists"> 先 DROP TABLE IF EXISTS</label>
+      <label class="check"><input type="checkbox" id="includeIndexes" checked> 导出索引</label>
+      <label class="check"><input type="checkbox" id="includeForeignKeys"> 导出外键</label>
+      <label class="check"><input type="checkbox" id="includeComments" checked> 导出注释</label>
+      <label class="check"><input type="checkbox" id="includeAutoIncrement" checked> 保留自增</label>
+      <label class="check"><input type="checkbox" id="createSchema" checked> 创建目标 Schema/库</label>
+      <label class="check"><input type="checkbox" id="ifNotExists"> CREATE TABLE IF NOT EXISTS</label>
+      <label class="check"><input type="checkbox" id="transaction" checked> 用事务包裹数据</label>
+      <label class="check"><input type="checkbox" id="disableForeignKeys" checked> 导入期间禁用外键检查</label>
+      <label class="check"><input type="checkbox" id="verify" checked> 导出后校验行数</label>
+      <label class="check"><input type="checkbox" id="upsert"> UPSERT（存在则更新）</label>
+      <label class="check"><input type="checkbox" id="perTable"> 每张表单独一个文件</label>
+      <label class="check"><input type="checkbox" id="gzip"> gzip 压缩输出</label>
+    </div>
+    <div class="grid">
+      <label>目标 Schema（默认同名库）<input id="schemaName" placeholder="留空则使用源库名" autocomplete="off"></label>
+      <label>输出目录<input id="outDir" value="exports" autocomplete="off"></label>
+      <label>输出文件名（可选）<input id="outFile" placeholder="留空自动命名" autocomplete="off"></label>
+      <label>每批行数<input id="batchSize" type="number" value="500" min="1"></label>
+      <label>每表最大行数<input id="maxRows" type="number" placeholder="不限" min="1"></label>
+      <label>每多少行 COMMIT<input id="commitEvery" type="number" placeholder="不单独提交" min="1"></label>
+    </div>
+  </section>
+
+  <section class="card actions">
+    <button id="previewBtn" class="secondary">预览 SQL</button>
+    <button id="exportBtn" class="primary">开始导出</button>
+    <span id="exportMsg" class="msg"></span>
+  </section>
+
+  <section class="card" id="previewCard" hidden>
+    <div class="card-head">
+      <h2>SQL 预览</h2>
+      <span id="previewMeta" class="hint"></span>
+    </div>
+    <pre id="preview"></pre>
+  </section>
+
+  <section class="card" id="jobCard" hidden>
+    <div class="card-head">
+      <h2>导出进度</h2>
+      <span id="jobState" class="hint"></span>
+    </div>
+    <div class="progress"><div id="bar"></div></div>
+    <p id="jobMsg" class="msg"></p>
+    <a id="downloadLink" class="download" hidden>下载 SQL 文件</a>
+  </section>
+</main>
+
+<footer>TransferDB 1.0.0 · 本地运行，数据不离开你的机器</footer>
+<script src="/app.js"></script>
+</body>
+</html>
