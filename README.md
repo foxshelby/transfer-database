@@ -118,7 +118,7 @@ java -jar target/transfer-database.jar web --port 8080
 1. 填写主机、端口、用户、密码、数据库，点击「测试连接」；成功后会自动列出数据库。
 2. 选择目标方言与选项，点击「加载表」。
 3. 勾选表，填写 WHERE / LIMIT / ORDER BY，选择 DDL/数据。
-4. 「预览 SQL」确认结果，或「导出」后台生成后下载。
+4. 「预览 SQL」确认结果，或「导出」后台生成后下载；「文件名」只填文件名时写入「输出目录」下，填绝对路径则按其位置保存。
 
 页面会记住除密码外的常用设置（localStorage）。默认只监听 127.0.0.1；如需局域网访问使用 `--bind 0.0.0.0`，并自行做好访问控制。
 
@@ -143,7 +143,7 @@ java -jar target/transfer-database.jar web --port 8080
 | `oracle` | Oracle 11g+ | `NUMBER/VARCHAR2(n CHAR)/CLOB/BLOB`、`HEXTORAW`、PL/SQL 大字段写入 |
 | `sqlserver` | SQL Server | `[标识符]`、`IDENTITY(1,1)`、`NVARCHAR(MAX)`、扩展属性注释 |
 | `sqlite` | SQLite | 无 schema 前缀、`INTEGER PRIMARY KEY AUTOINCREMENT` |
-| `dm` | 达梦 DM8 | `NUMBER/VARCHAR/CLOB/BLOB`、`IDENTITY(1,1)`、`COMMENT ON` |
+| `dm` | 达梦 DM8 | `NUMBER/VARCHAR/CLOB/BLOB`、`IDENTITY(1,1)`、`COMMENT ON`、自动 `CREATE SCHEMA`、`SET IDENTITY_INSERT`、`DROP TABLE IF EXISTS` |
 
 ### upsert 支持矩阵
 
@@ -163,7 +163,7 @@ java -jar target/transfer-database.jar web --port 8080
 
 | MySQL | PostgreSQL | Oracle | SQL Server | SQLite |
 | --- | --- | --- | --- | --- |
-| `BIGINT UNSIGNED`（自增） | `bigint` + IDENTITY | `NUMBER(20)` + IDENTITY | `numeric(20)` + IDENTITY | `INTEGER` + AUTOINCREMENT |
+| `BIGINT UNSIGNED`（自增） | `bigint` + IDENTITY | `NUMBER(20)` + IDENTITY | `bigint` + IDENTITY | `INTEGER` + AUTOINCREMENT |
 | `TINYINT(1)` | `boolean` | `NUMBER(3)` | `smallint` | `INTEGER` |
 | `ENUM/SET` | `varchar(n)` | `VARCHAR2(n CHAR)` | `nvarchar(n)` | `TEXT` |
 | `JSON` | `jsonb` | `CLOB` | `nvarchar(max)` | `TEXT` |
@@ -173,18 +173,21 @@ java -jar target/transfer-database.jar web --port 8080
 
 ## 实测验证
 
-- `./mvnw test`：23 个测试全部通过（含可选的真实 SQL Server 回灌测试；未设置 `TRANSFERDB_SQLSERVER_URL` 时该测试自动跳过，其余 22 个通过）。
-- **SQLite**：导出的脚本用 sqlite3 执行后，中文、换行、`O'Reilly`、BLOB、JSON、BIT、ENUM、日期时间与源库一致。
-- **PostgreSQL 16**：把 `exports/demo-postgresql.sql` 直接执行到真实 PG 16，3 张表数据、注释、索引、`jsonb`、`bytea`、`bit(8)` 全部正确。
-- **MySQL 8.4**：导出脚本导入全新的 MySQL 8.4 实例，数据逐字段一致。
-- **SQL Server（Azure SQL Edge 15，T-SQL 兼容）**：DDL+数据真实执行通过，中文、JSON、VARBINARY、BIT、IDENTITY 与源库一致；`--upsert` 生成的 `MERGE` 二次执行后行数不变、被改字段正确更新。复现方式：
+- `./mvnw test`：28 个测试（27 个通过 + 1 个可选的真实 SQL Server 回灌测试；未设置 `TRANSFERDB_SQLSERVER_URL` 时该测试自动跳过）。
+- 以下 SQLite / PostgreSQL / MySQL / Oracle 四条为本轮（2026-12）用真实数据库重新执行的结果；达梦条目为此前轮次的真机结果，本轮未重跑（改动不涉及 DM 输出）。
+- **SQLite**：导出的脚本用 JDBC 执行两遍（`PRAGMA foreign_keys` 开启），4 张表 11 行、2 个外键、中文/换行/`O'Reilly`/BLOB/JSON/BIT/ENUM/日期时间逐项与源库一致，重跑仍成功。
+- **PostgreSQL 16**：把 `--target postgresql --fks --drop` 的脚本用 `psql -v ON_ERROR_STOP=1` 执行到真实 PG 16，0 错误，4 张表 11 行、2 个外键、`jsonb`/`bytea`/`bit(8)`/中文全部正确，同一脚本重跑幂等。修复了 `BIGINT UNSIGNED` 自增列与普通列类型不一致导致外键无法创建的问题。
+- **MySQL 8.4**：`--target mysql` 脚本用 `mysql --default-character-set=utf8mb4` 导入全新的 MySQL 8.4 实例，4 张表 11 行逐字段一致。
+- **Oracle XE 21c**：`--target oracle --fks --drop` 脚本用 sqlplus 执行到真实 Oracle 21c，0 错误，4 张表 11 行、2 个外键、JSON/中文/emoji/BLOB/CLOB 正确，同一脚本重跑幂等。修复了 `DEFAULT` 必须在 `NOT NULL` 之前、以及 `--drop` 在空库报 `ORA-00942` 的问题。
+- **SQL Server（Azure SQL Edge 15，T-SQL 兼容）**：此前已在真实 Azure SQL Edge 上回灌通过（DDL+数据、中文、JSON、VARBINARY、BIT、IDENTITY；`--upsert` 的 `MERGE` 二次执行行数不变、被改字段正确更新）。本轮因镜像下载（`mcr.microsoft.com` 限速）无法重跑真机；本轮修复的 `BIGINT UNSIGNED` → `bigint` 映射由 `DialectDdlTest` 覆盖，未在真机验证。复现方式：
   ```bash
   docker run -d --name transferdb-mssql -e ACCEPT_EULA=Y \
     -e MSSQL_SA_PASSWORD='Str0ng!Passw0rd' -p 14333:1433 mcr.microsoft.com/azure-sql-edge:latest
   TRANSFERDB_SQLSERVER_URL='jdbc:sqlserver://127.0.0.1:14333;encrypt=false;trustServerCertificate=true' \
     ./mvnw -Dtest=SqlServerRoundTripTest test
   ```
-- Oracle / 达梦语法按各自方言生成；MERGE 语句经 sqlglot 30.40 按 oracle 方言逐条解析通过。Oracle XE 21c 镜像只有 amd64 版，在 arm64 Docker 上启动报 `ORA-12547: TNS:lost contact`（模拟器兼容问题），达梦无公共镜像，因此这两者未做真实执行，建议上线前在目标库空库试跑。
+- **达梦 DM8**：`docker/dm8_single` 镜像（DM8 2024-10 版）真机验证通过：`export --target dm --fks --drop` 生成的脚本用 disql 执行，24 条语句 0 错误，4 张表 11 行数据、主键/外键、identity 原值、中文/emoji/BLOB/JSON/保留字全部正确；同一脚本重跑仍成功（幂等）。细节见 [`dm8-verification.md`](dm8-verification.md)。
+- **KingbaseES**：没有可公开拉取的官方镜像，因此未在真实 KingbaseES 上执行；`--target kingbase` 生成的脚本在 PostgreSQL 16 上完整执行通过（语法兼容 PostgreSQL），仍建议上线前在真实 KingbaseES 空库试跑。
 - 行数校验只比行数，不比对字段内容；需要逐字节校验时请核对输出的 SHA-256。
 
 > 中文乱码提示：用 `mysql` 客户端导入 SQL 文件时加 `--default-character-set=utf8mb4`，否则可能被按 latin1 解释造成二次编码。
@@ -192,7 +195,15 @@ java -jar target/transfer-database.jar web --port 8080
 ## 限制与注意事项
 
 - 目标库/schema 需提前存在（默认会生成 `CREATE SCHEMA/TABLE`，但 Oracle 的 schema 通常等同于用户，需先建用户）。可用 `--no-create-schema` 关闭建 schema。
-- 无符号 `BIGINT` 在 PostgreSQL 中若为自增列会退化为 `bigint`（identity 不支持 numeric）；超过 2^63-1 的值请改用 `numeric(20)` 并自行处理。
+- `--schema NAME` 只影响**目标** DDL 的 schema 前缀，不会改变源库读取（源库一律读 `--database` 指定的库）。
+- `--fks` 生成的外键 `ALTER TABLE` 统一放在数据之后（DM/Oracle 建外键不要求数据先存在，但这样能避免建表顺序或数据引用导致的中断）。
+- `--per-table` 按外键依赖输出 `01-xxx.sql`、`02-xxx.sql`……，外键语句放在最后一个文件的数据之后；请按文件名顺序执行。
+- **达梦 DM8**：脚本请用 disql（或 DM 管理工具）执行；`CREATE SCHEMA` 语句在脚本中自带 `/` 块结束符，缺少它 disql 会报 `The script file is not complete`。
+- **达梦 DM8**：`VARCHAR(n)` 默认按**字节**计（`LENGTH_IN_CHAR=0` 的实例），MySQL 按字符计；接近列宽上限的中文/emoji 文本可能报 `Column ... out of length`，必要时建库时设 `LENGTH_IN_CHAR=1` 或自行扩宽。
+- **达梦 DM8**：MySQL 的 `DEFAULT ''` 不会出现在 DM DDL 中（DM 中 `''` 等价 NULL），数据本身照常插入。
+- **达梦 DM8**：`SET IDENTITY_INSERT` 显式插入自增值后，identity 计数器会被推进到最大值+1，需要「原样重置」时请先 `TRUNCATE` 或用 `ALTER TABLE ... ALTER COLUMN ... SET INCREMENT` 调整。
+- 无符号 `BIGINT` 在 PostgreSQL、SQL Server 中统一映射为 `bigint`（identity 列不支持 `numeric`，且外键要求两端类型一致）；超过 2^63-1 的值会被目标库拒绝，需要改用 `numeric(20)` 并自行处理外键。
+- **Oracle**：生成的列定义把 `DEFAULT` 放在 `NOT NULL` 之前（Oracle 语法要求）；`--drop` 使用 `BEGIN EXECUTE IMMEDIATE ... EXCEPTION ...` 匿名块并以 `/` 结束，适用于 SQL*Plus；用 JDBC/其他工具执行时请去掉单独的 `/` 行。
 - `upsert` 依赖目标表有主键；无主键表会退化为普通 INSERT，Oracle/达梦含超大 LOB 的行也退化为 INSERT。
 - 预览行数按“脚本行数”截断，不是按数据行数。
 - Web 界面导出为异步任务，大表导出时请保持页面打开直到任务完成。

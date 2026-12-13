@@ -30,7 +30,7 @@ public final class DdlGenerator {
             return new DdlScript(statements, foreignKeys);
         }
         if (options.dropIfExists) {
-            statements.add(dialect.dropTable(qualified, dialect.supportsIfNotExists()));
+            statements.add(dialect.dropTable(qualified, options.dropIfExists));
         }
         if (options.createTable) {
             statements.add(dialect.createTable(table, schema, options));

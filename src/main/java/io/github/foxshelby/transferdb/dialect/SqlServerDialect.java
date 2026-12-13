@@ -164,7 +164,10 @@ public final class SqlServerDialect extends AbstractDialect {
             case "integer":
                 return column.isUnsigned() ? "bigint" : "int";
             case "bigint":
-                return column.isUnsigned() ? "numeric(20)" : "bigint";
+                // SQL Server has no unsigned integers. numeric(20) would hold the full range but breaks
+                // foreign keys and joins against bigint identity columns, so keep bigint and let values
+                // beyond 2^63-1 fail loudly instead of corrupting relationships.
+                return "bigint";
             case "decimal":
             case "numeric":
                 return "decimal(" + Math.min(38, Math.max(1, precision)) + "," + Math.min(scale, 38) + ")";

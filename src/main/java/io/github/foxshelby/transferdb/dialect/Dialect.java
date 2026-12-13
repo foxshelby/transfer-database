@@ -58,6 +58,11 @@ public interface Dialect {
 
     String dropTable(String qualifiedName, boolean ifExists);
 
+    /** Oracle requires {@code DEFAULT ...} before {@code NOT NULL} on a column. */
+    default boolean defaultBeforeNotNull() {
+        return false;
+    }
+
     String createSchema(String schema);
 
     List<String> comments(TableMeta table, String schema);

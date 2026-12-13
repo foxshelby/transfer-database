@@ -19,6 +19,7 @@ import java.net.URLEncoder;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.nio.file.Paths;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -139,6 +140,9 @@ public final class WebServer {
             error(exchange, 400, "请求 JSON 无效: " + e.getMessage());
             return;
         }
+        if (request.output != null) {
+            resolveOutputFile(request);
+        }
         if (request.output != null && request.output.preview) {
             try {
                 ExportResult result = new ExportService().export(request);
@@ -156,6 +160,26 @@ public final class WebServer {
         body.put("jobId", id);
         body.put("state", job.state);
         json(exchange, 202, body);
+    }
+
+    /**
+     * The page labels the two fields as "输出目录" and "文件名"; a bare file name must land inside
+     * the configured directory instead of the process working directory.
+     */
+    private void resolveOutputFile(ExportRequest request) {
+        String file = request.output.file;
+        if (file == null || file.isBlank()) {
+            return;
+        }
+        Path path = Paths.get(file);
+        if (path.isAbsolute()) {
+            return;
+        }
+        String directory = request.output.directory;
+        if (directory == null || directory.isBlank()) {
+            directory = "exports";
+        }
+        request.output.file = Paths.get(directory).resolve(path).toString();
     }
 
     private void runJob(Job job, ExportRequest request) {

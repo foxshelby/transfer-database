@@ -83,9 +83,9 @@ public class PostgreSqlDialect extends AbstractDialect {
                 return column.isUnsigned() ? "bigint" : "integer";
             case "bigint":
                 if (column.isUnsigned()) {
-                    // PostgreSQL 的 identity 只支持 smallint/integer/bigint，
-                    // 无符号 BIGINT 自增列退化为 bigint，普通列保留数值精度。
-                    return column.isAutoIncrement() ? "bigint" : "numeric(20)";
+                    // PostgreSQL 外键要求两端类型一致，而 identity 只支持 smallint/integer/bigint，
+                    // 因此无符号 BIGINT 统一映射为 bigint；超过 2^63-1 的取值需改 numeric 并同步改引用列。
+                    return "bigint";
                 }
                 return "bigint";
             case "decimal":

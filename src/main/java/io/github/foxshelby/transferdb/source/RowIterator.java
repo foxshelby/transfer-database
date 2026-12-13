@@ -84,11 +84,15 @@ public final class RowIterator implements AutoCloseable {
             case "int":
             case "integer":
             case "bigint":
-            case "year":
                 value = rs.getObject(index);
                 if (value instanceof Boolean bool) {
                     value = bool ? 1 : 0;
                 }
+                break;
+            case "year":
+                // MySQL YEAR is a number; Connector/J may hand back java.sql.Date, which would be
+                // rendered as '2024-01-01' and rejected by numeric targets such as DM NUMBER(4).
+                value = rs.getInt(index);
                 break;
             case "decimal":
             case "numeric":

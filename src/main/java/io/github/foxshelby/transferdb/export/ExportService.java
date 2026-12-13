@@ -8,6 +8,7 @@ import io.github.foxshelby.transferdb.config.TableRequest;
 import io.github.foxshelby.transferdb.dialect.Dialect;
 import io.github.foxshelby.transferdb.dialect.Dialects;
 import io.github.foxshelby.transferdb.meta.ColumnMeta;
+import io.github.foxshelby.transferdb.meta.ForeignKeyMeta;
 import io.github.foxshelby.transferdb.meta.TableMeta;
 import io.github.foxshelby.transferdb.source.MySqlSource;
 import io.github.foxshelby.transferdb.source.RowIterator;
@@ -92,8 +93,11 @@ public final class ExportService {
             SqlScriptWriter sql = new SqlScriptWriter(writer);
             header(sql, req, dialect, schema, requests.size());
             preamble(sql, dialect, req);
-            writeDdl(sql, req, dialect, requests, metas, schema);
+            List<String> foreignKeys = writeDdl(sql, req, dialect, requests, metas, schema);
             writeData(sql, req, dialect, source, requests, metas, schema, result, listener, Long.MAX_VALUE);
+            for (String foreignKey : foreignKeys) {
+                sql.statement(foreignKey);
+            }
             postamble(sql, dialect, req);
             footer(sql, requests.size(), result.rows, sql.statements());
             sql.flush();
@@ -109,9 +113,15 @@ public final class ExportService {
     private void writePerTable(ExportRequest req, Dialect dialect, MySqlSource source,
                                List<TableRequest> requests, Map<String, TableMeta> metas, String schema,
                                ExportResult result, ProgressListener listener) throws IOException, SQLException {
-        for (TableRequest tableRequest : requests) {
+        // Files must be executed in dependency order, and foreign keys can only be added once every
+        // referenced table is populated: parents come first, keys go into the last file.
+        List<TableRequest> ordered = dependencyOrder(requests, metas);
+        List<String> foreignKeys = new ArrayList<>();
+        for (int i = 0; i < ordered.size(); i++) {
+            TableRequest tableRequest = ordered.get(i);
+            boolean last = i == ordered.size() - 1;
             TableMeta meta = metas.get(tableRequest.name);
-            Path file = outputFile(req, Naming.fileSafe(meta.name));
+            Path file = outputFile(req, String.format("%02d-%s", i + 1, Naming.fileSafe(meta.name)));
             Files.createDirectories(file.toAbsolutePath().getParent());
             try (OutputStream stream = openStream(file);
                  Writer writer = new BufferedWriter(new OutputStreamWriter(stream, StandardCharsets.UTF_8))) {
@@ -120,9 +130,14 @@ public final class ExportService {
                 long statementsBefore = sql.statements();
                 header(sql, req, dialect, schema, 1);
                 preamble(sql, dialect, req);
-                writeDdl(sql, req, dialect, List.of(tableRequest), metas, schema);
+                foreignKeys.addAll(writeDdl(sql, req, dialect, List.of(tableRequest), metas, schema));
                 writeData(sql, req, dialect, source, List.of(tableRequest), metas, schema, result, listener,
                         Long.MAX_VALUE);
+                if (last) {
+                    for (String foreignKey : foreignKeys) {
+                        sql.statement(foreignKey);
+                    }
+                }
                 postamble(sql, dialect, req);
                 footer(sql, 1, result.rows - rowsBefore, sql.statements() - statementsBefore);
                 sql.flush();
@@ -134,6 +149,52 @@ public final class ExportService {
         }
     }
 
+    /**
+     * Stable topological order for per-table output: a table is placed once every table it
+     * references (and that is part of this export) is placed. A dependency cycle falls back to the
+     * original order.
+     */
+    private List<TableRequest> dependencyOrder(List<TableRequest> requests, Map<String, TableMeta> metas) {
+        List<TableRequest> remaining = new ArrayList<>(requests);
+        List<TableRequest> ordered = new ArrayList<>(requests.size());
+        while (!remaining.isEmpty()) {
+            TableRequest ready = null;
+            for (TableRequest candidate : remaining) {
+                if (dependenciesSatisfied(candidate, remaining, metas)) {
+                    ready = candidate;
+                    break;
+                }
+            }
+            if (ready == null) {
+                ordered.addAll(remaining);
+                break;
+            }
+            remaining.remove(ready);
+            ordered.add(ready);
+        }
+        return ordered;
+    }
+
+    private static boolean dependenciesSatisfied(TableRequest candidate, List<TableRequest> remaining,
+                                                 Map<String, TableMeta> metas) {
+        TableMeta meta = metas.get(candidate.name);
+        if (meta == null) {
+            return true;
+        }
+        for (ForeignKeyMeta foreignKey : meta.foreignKeys) {
+            String referenced = foreignKey.referencedTable;
+            if (referenced == null || referenced.equalsIgnoreCase(candidate.name)) {
+                continue;
+            }
+            for (TableRequest other : remaining) {
+                if (other != candidate && other.name.equalsIgnoreCase(referenced)) {
+                    return false;
+                }
+            }
+        }
+        return true;
+    }
+
     private void writePreview(ExportRequest req, Dialect dialect, MySqlSource source,
                               List<TableRequest> requests, Map<String, TableMeta> metas, String schema,
                               ExportResult result, ProgressListener listener) throws IOException, SQLException {
@@ -141,9 +202,12 @@ public final class ExportService {
         SqlScriptWriter sql = new SqlScriptWriter(buffer);
         header(sql, req, dialect, schema, requests.size());
         preamble(sql, dialect, req);
-        writeDdl(sql, req, dialect, requests, metas, schema);
+        List<String> foreignKeys = writeDdl(sql, req, dialect, requests, metas, schema);
         long cap = Math.max(1, req.output.previewLines);
         writeData(sql, req, dialect, source, requests, metas, schema, result, listener, cap);
+        for (String foreignKey : foreignKeys) {
+            sql.statement(foreignKey);
+        }
         postamble(sql, dialect, req);
         footer(sql, requests.size(), result.rows, sql.statements());
         sql.flush();
@@ -164,10 +228,17 @@ public final class ExportService {
         result.statements = sql.statements();
     }
 
-    private void writeDdl(SqlScriptWriter sql, ExportRequest req, Dialect dialect,
-                          List<TableRequest> requests, Map<String, TableMeta> metas, String schema) throws IOException {
+    /**
+     * Writes the table-level DDL and returns the foreign key statements, which the caller emits
+     * after the data (targets such as DM validate foreign keys at creation time, so rows must
+     * already exist).
+     */
+    private List<String> writeDdl(SqlScriptWriter sql, ExportRequest req, Dialect dialect,
+                                  List<TableRequest> requests, Map<String, TableMeta> metas, String schema)
+            throws IOException {
+        List<String> foreignKeys = new ArrayList<>();
         if (!req.includeDdl) {
-            return;
+            return foreignKeys;
         }
         if (req.ddl.createSchema) {
             String statement = dialect.createSchema(schema);
@@ -175,7 +246,6 @@ public final class ExportService {
                 sql.statement(statement);
             }
         }
-        List<String> foreignKeys = new ArrayList<>();
         for (TableRequest tableRequest : requests) {
             TableMeta meta = metas.get(tableRequest.name);
             DdlGenerator.DdlScript script = DdlGenerator.generate(meta, schema, dialect, req);
@@ -184,9 +254,7 @@ public final class ExportService {
             }
             foreignKeys.addAll(script.foreignKeys());
         }
-        for (String statement : foreignKeys) {
-            sql.statement(statement);
-        }
+        return foreignKeys;
     }
 
     private void writeData(SqlScriptWriter sql, ExportRequest req, Dialect dialect, MySqlSource source,
@@ -224,11 +292,12 @@ public final class ExportService {
                 sql.statement(dialect.identityInsertOn(qualified));
             }
             long cap = data.maxRowsPerTable == null ? rowCap : Math.min(rowCap, data.maxRowsPerTable);
-            try (RowIterator iterator = source.openRows(meta, schema, tableRequest)) {
+            // The target schema name (--schema) must never leak into source-side reads.
+            try (RowIterator iterator = source.openRows(meta, req.source.database, tableRequest)) {
                 long rows = DataGenerator.write(sql, iterator, meta, schema, dialect, req, cap, listener);
                 result.rows += rows;
                 if (data.verify && !req.output.preview) {
-                    validate(result, source, meta, schema, tableRequest, cap, rows);
+                    validate(result, source, meta, req.source.database, tableRequest, cap, rows);
                 }
                 if (listener != null) {
                     listener.onProgress(meta.name, rows, sql.statements());
@@ -254,13 +323,13 @@ public final class ExportService {
         }
     }
 
-    private void validate(ExportResult result, MySqlSource source, TableMeta meta, String schema,
+    private void validate(ExportResult result, MySqlSource source, TableMeta meta, String sourceSchema,
                           TableRequest tableRequest, long cap, long exportedRows) {
         TableValidation validation = new TableValidation();
         validation.table = meta.name;
         validation.exportedRows = exportedRows;
         try {
-            long total = source.countRows(meta, schema, tableRequest);
+            long total = source.countRows(meta, sourceSchema, tableRequest);
             long offset = tableRequest.offset == null ? 0 : tableRequest.offset;
             long expected = Math.max(0, total - offset);
             if (tableRequest.limit != null) {

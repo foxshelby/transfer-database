@@ -102,11 +102,15 @@ public abstract class AbstractDialect implements Dialect {
                 sb.append(' ').append(identity);
             }
         }
+        String def = defaultClause(column, options);
+        boolean defaultFirst = defaultBeforeNotNull() && !def.isBlank();
+        if (defaultFirst) {
+            sb.append(' ').append(def);
+        }
         if (!column.nullable) {
             sb.append(" NOT NULL");
         }
-        String def = defaultClause(column, options);
-        if (!def.isBlank()) {
+        if (!defaultFirst && !def.isBlank()) {
             sb.append(' ').append(def);
         }
         String extra = extraColumnClause(column);

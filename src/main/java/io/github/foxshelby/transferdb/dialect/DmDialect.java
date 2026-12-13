@@ -205,7 +205,32 @@ public final class DmDialect extends AbstractDialect {
 
     @Override
     public String createSchema(String schema) {
-        return null;
+        // DM8 has no CREATE SCHEMA IF NOT EXISTS, and disql only recognises a schema definition
+        // once it sees the "/" block terminator - without it the whole script is reported as
+        // incomplete. A quoted name keeps lower-case schemas usable on case-sensitive instances.
+        return "CREATE SCHEMA " + quote(schema) + ";\n/";
+    }
+
+    @Override
+    public String dropTable(String qualifiedName, boolean ifExists) {
+        // DM8 accepts DROP TABLE IF EXISTS, so re-running an exported script is safe even when
+        // --if-not-exists is set and the table does not exist yet.
+        return "DROP TABLE IF EXISTS " + qualifiedName + ";";
+    }
+
+    @Override
+    public boolean supportsIdentityInsert() {
+        return true;
+    }
+
+    @Override
+    public String identityInsertOn(String qualifiedName) {
+        return "SET IDENTITY_INSERT " + qualifiedName + " ON;";
+    }
+
+    @Override
+    public String identityInsertOff(String qualifiedName) {
+        return "SET IDENTITY_INSERT " + qualifiedName + " OFF;";
     }
 
     @Override

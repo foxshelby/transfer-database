@@ -220,6 +220,29 @@ public final class OracleDialect extends AbstractDialect {
     }
 
     @Override
+    public boolean defaultBeforeNotNull() {
+        return true;
+    }
+
+    /**
+     * Oracle 21c has no {@code DROP TABLE IF EXISTS}; an anonymous block plus a slash terminator is
+     * understood by SQL*Plus and by most Oracle migration tools.
+     */
+    @Override
+    public String dropTable(String qualifiedName, boolean ifExists) {
+        if (!ifExists) {
+            return super.dropTable(qualifiedName, false);
+        }
+        return "BEGIN\n"
+                + "  EXECUTE IMMEDIATE 'DROP TABLE " + qualifiedName + "';\n"
+                + "EXCEPTION\n"
+                + "  WHEN OTHERS THEN\n"
+                + "    IF SQLCODE != -942 THEN RAISE; END IF;\n"
+                + "END;\n"
+                + "/";
+    }
+
+    @Override
     public boolean supportsTransaction() {
         return true;
     }

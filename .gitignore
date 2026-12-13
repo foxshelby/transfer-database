@@ -28,6 +28,7 @@ target/
 .m2repo/
 .pgtest/
 exports/
+.tmp/
 .DS_Store
 
 .idea/
