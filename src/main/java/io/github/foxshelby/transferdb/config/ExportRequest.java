@@ -13,6 +13,13 @@ public class ExportRequest {
     public String dialect = "postgresql";
     /** Tables to export; empty means every base table in the source database. */
     public List<TableRequest> tables = new ArrayList<>();
+    /**
+     * 只导出名字匹配这些通配符的表（如 {@code *_cej}）；为空表示不限。
+     * 在查询任何表之前生效，被排除的表一个字节都不会传输。
+     */
+    public List<String> includeTables = new ArrayList<>();
+    /** 名字匹配这些通配符的表直接跳过（如分表 {@code *_qtj}、{@code *_tx}）。 */
+    public List<String> excludeTables = new ArrayList<>();
 
     /** Export schema (CREATE TABLE ...) statements. */
     public boolean includeDdl = true;
@@ -22,6 +29,8 @@ public class ExportRequest {
     public DdlOptions ddl = new DdlOptions();
     public DataOptions data = new DataOptions();
     public OutputOptions output = new OutputOptions();
+    /** 应用到所有导出表的全局条件，见 {@link FilterOptions}。 */
+    public FilterOptions filter = new FilterOptions();
 
     public ExportRequest() {
     }
@@ -63,6 +72,15 @@ public class ExportRequest {
         }
         if (output == null) {
             output = new OutputOptions();
+        }
+        if (filter == null) {
+            filter = new FilterOptions();
+        }
+        if (includeTables == null) {
+            includeTables = new ArrayList<>();
+        }
+        if (excludeTables == null) {
+            excludeTables = new ArrayList<>();
         }
     }
 }

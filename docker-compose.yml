@@ -1,0 +1,61 @@
+# TransferDB 一键运行：应用（Web 界面）+ 演示用 MySQL
+#
+#   docker compose up -d --build     启动
+#   docker compose logs -f app       看日志
+#   docker compose down              停止（加 -v 连演示库数据一起删）
+#
+# 启动后打开 http://127.0.0.1:8080 ，源库填：
+#   主机 mysql  端口 3306  用户 root  密码 root  数据库 demo
+name: transferdb
+
+services:
+  app:
+    build:
+      context: .
+    image: transfer-database:1.0.0
+    container_name: transferdb
+    ports:
+      - "8080:8080"
+    environment:
+      JAVA_OPTS: "-XX:MaxRAMPercentage=75 -Dfile.encoding=UTF-8"
+    volumes:
+      # 导出的 SQL 落在宿主机 ./exports，容器重建也不会丢
+      - ./exports:/app/exports
+    depends_on:
+      mysql:
+        condition: service_healthy
+    healthcheck:
+      # 镜像内没有 curl，用 bash 的 /dev/tcp 探测端口
+      test: ["CMD", "bash", "-c", "exec 3<>/dev/tcp/127.0.0.1/8080"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 20s
+    restart: unless-stopped
+
+  mysql:
+    image: mysql:8.0
+    container_name: transferdb-mysql
+    environment:
+      MYSQL_ROOT_PASSWORD: root
+      MYSQL_DATABASE: demo
+      TZ: Asia/Shanghai
+    command:
+      - --character-set-server=utf8mb4
+      - --collation-server=utf8mb4_0900_ai_ci
+    ports:
+      # 宿主机 3307 是给本机客户端/IDE 连的，不与容器内 3306 冲突
+      - "3307:3306"
+    volumes:
+      - ./docker/init.sql:/docker-entrypoint-initdb.d/init.sql:ro
+      - mysql-data:/var/lib/mysql
+    healthcheck:
+      test: ["CMD-SHELL", "mysqladmin ping -h127.0.0.1 -uroot -proot --silent"]
+      interval: 5s
+      timeout: 5s
+      retries: 30
+      start_period: 20s
+    restart: unless-stopped
+
+volumes:
+  mysql-data:

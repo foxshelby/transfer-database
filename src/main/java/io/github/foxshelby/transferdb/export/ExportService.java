@@ -3,6 +3,7 @@ package io.github.foxshelby.transferdb.export;
 import io.github.foxshelby.transferdb.config.DataOptions;
 import io.github.foxshelby.transferdb.config.DdlOptions;
 import io.github.foxshelby.transferdb.config.ExportRequest;
+import io.github.foxshelby.transferdb.config.FilterOptions;
 import io.github.foxshelby.transferdb.config.OutputOptions;
 import io.github.foxshelby.transferdb.config.TableRequest;
 import io.github.foxshelby.transferdb.dialect.Dialect;
@@ -13,6 +14,7 @@ import io.github.foxshelby.transferdb.meta.TableMeta;
 import io.github.foxshelby.transferdb.source.MySqlSource;
 import io.github.foxshelby.transferdb.source.RowIterator;
 import io.github.foxshelby.transferdb.util.Naming;
+import io.github.foxshelby.transferdb.util.TablePatterns;
 
 import java.io.BufferedWriter;
 import java.io.IOException;
@@ -21,6 +23,7 @@ import java.io.OutputStream;
 import java.io.OutputStreamWriter;
 import java.io.StringWriter;
 import java.io.Writer;
+import java.nio.charset.Charset;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -31,8 +34,10 @@ import java.sql.SQLException;
 import java.time.LocalDateTime;
 import java.time.format.DateTimeFormatter;
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.HexFormat;
 import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
@@ -60,9 +65,20 @@ public final class ExportService {
             } catch (SQLException e) {
                 throw new ExportException("无法连接 MySQL (" + describe(req) + "): " + e.getMessage(), e);
             }
-            List<TableRequest> requests = resolveTables(source, req);
-            Map<String, TableMeta> metas = loadMetadata(source, requests);
+            List<String> excluded = new ArrayList<>();
+            List<TableRequest> requests = resolveTables(source, req, excluded);
+            result.excludedTables.addAll(excluded);
+            Map<String, TableMeta> metas = loadMetadata(source, requests, listener);
             String schema = schema(req);
+            if (req.filter != null && req.filter.skipMissingColumns) {
+                List<String> skipped = new ArrayList<>();
+                requests = MissingColumnFilter.apply(requests, metas, req.filter.where, skipped);
+                result.skippedTables.addAll(skipped);
+                if (requests.isEmpty()) {
+                    throw new ExportException("所有表都缺少全局 WHERE 引用的列，已全部跳过: "
+                            + String.join(", ", result.skippedTables));
+                }
+            }
             result.tables = requests.size();
             if (req.output.preview) {
                 writePreview(req, dialect, source, requests, metas, schema, result, listener);
@@ -82,6 +98,26 @@ public final class ExportService {
         }
     }
 
+    /**
+     * 只解析「将会导出哪些表」，不读取元数据、不导出数据。用来在真正的导出前确认筛选条件
+     * （尤其是分表的 include/exclude 通配符）是否符合预期。
+     */
+    public List<String> previewTableNames(ExportRequest request) {
+        ExportRequest req = normalize(request);
+        try (MySqlSource source = new MySqlSource(req.source)) {
+            try {
+                source.ping();
+            } catch (SQLException e) {
+                throw new ExportException("无法连接 MySQL (" + describe(req) + "): " + e.getMessage(), e);
+            }
+            List<String> excluded = new ArrayList<>();
+            List<TableRequest> tables = resolveTables(source, req, excluded);
+            return tables.stream().map(t -> t.name).toList();
+        } catch (SQLException e) {
+            throw new ExportException("读取表清单失败: " + e.getMessage(), e);
+        }
+    }
+
     private void writeSingleFile(ExportRequest req, Dialect dialect, MySqlSource source,
                                  List<TableRequest> requests, Map<String, TableMeta> metas, String schema,
                                  ExportResult result, ProgressListener listener) throws IOException, SQLException {
@@ -89,7 +125,7 @@ public final class ExportService {
         Files.createDirectories(file.toAbsolutePath().getParent());
         long statementCount;
         try (OutputStream stream = openStream(file);
-             Writer writer = new BufferedWriter(new OutputStreamWriter(stream, StandardCharsets.UTF_8))) {
+             Writer writer = new BufferedWriter(new OutputStreamWriter(stream, charset(req.output)))) {
             SqlScriptWriter sql = new SqlScriptWriter(writer);
             header(sql, req, dialect, schema, requests.size());
             preamble(sql, dialect, req);
@@ -124,7 +160,7 @@ public final class ExportService {
             Path file = outputFile(req, String.format("%02d-%s", i + 1, Naming.fileSafe(meta.name)));
             Files.createDirectories(file.toAbsolutePath().getParent());
             try (OutputStream stream = openStream(file);
-                 Writer writer = new BufferedWriter(new OutputStreamWriter(stream, StandardCharsets.UTF_8))) {
+                 Writer writer = new BufferedWriter(new OutputStreamWriter(stream, charset(req.output)))) {
                 SqlScriptWriter sql = new SqlScriptWriter(writer);
                 long rowsBefore = result.rows;
                 long statementsBefore = sql.statements();
@@ -279,8 +315,13 @@ public final class ExportService {
                 }
             }
         }
-        for (TableRequest tableRequest : requests) {
+        for (int tableIndex = 0; tableIndex < requests.size(); tableIndex++) {
+            TableRequest tableRequest = requests.get(tableIndex);
             TableMeta meta = metas.get(tableRequest.name);
+            if (listener != null) {
+                // 先报一次「开始导出这张表」，大表扫描期间界面才有变化
+                listener.onTableStart(meta.name, tableIndex + 1, requests.size());
+            }
             String qualified = dialect.qualify(schema, meta.name);
             List<ColumnMeta> columns = source.selectColumns(meta, tableRequest);
             if (columns.isEmpty()) {
@@ -392,6 +433,7 @@ public final class ExportService {
         sql.comment("源数据库: " + req.source.database + " @ " + req.source.host + ":" + req.source.port);
         sql.comment("目标方言: " + dialect.label() + " (" + dialect.id() + ")");
         sql.comment("目标 Schema: " + schema);
+        sql.comment("文件编码: " + (req.output.encoding == null ? "UTF-8" : req.output.encoding));
         sql.comment("表数量: " + tables);
         sql.comment("导出时间: " + LocalDateTime.now().format(DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss")));
         sql.comment("工具版本: 1.0.0");
@@ -402,6 +444,16 @@ public final class ExportService {
     private void footer(SqlScriptWriter sql, int tables, long rows, long statements) throws IOException {
         sql.blank();
         sql.comment("导出完成: " + tables + " 张表, " + rows + " 行数据, " + statements + " 条语句");
+    }
+
+    private static Charset charset(OutputOptions output) {
+        String name = output == null || output.encoding == null || output.encoding.isBlank()
+                ? "UTF-8" : output.encoding.trim();
+        try {
+            return Charset.forName(name);
+        } catch (Exception e) {
+            throw new ExportException("不支持的输出编码: " + name);
+        }
     }
 
     private Path outputFile(ExportRequest req, String tableFragment) {
@@ -435,40 +487,91 @@ public final class ExportService {
     }
 
     private List<TableRequest> resolveTables(MySqlSource source, ExportRequest req) throws SQLException {
+        return resolveTables(source, req, new ArrayList<>());
+    }
+
+    private List<TableRequest> resolveTables(MySqlSource source, ExportRequest req, List<String> excluded)
+            throws SQLException {
+        List<TableRequest> tables = new ArrayList<>();
         if (!req.exportAllTables()) {
-            List<TableRequest> tables = new ArrayList<>();
             for (TableRequest table : req.tables) {
                 if (table != null && table.name != null && !table.name.isBlank()) {
-                    tables.add(table);
+                    tables.add(table.copy());
                 }
             }
             if (tables.isEmpty()) {
                 throw new ExportException("请至少指定一张表，或使用导出全部表");
             }
-            return tables;
+        } else {
+            for (String name : source.listTables(req.source.database)) {
+                tables.add(new TableRequest(name));
+            }
+            if (tables.isEmpty()) {
+                throw new ExportException("数据库 " + req.source.database + " 中没有可导出的表");
+            }
         }
-        List<TableRequest> tables = new ArrayList<>();
-        for (String name : source.listTables(req.source.database)) {
-            TableRequest table = new TableRequest();
-            table.name = name;
-            tables.add(table);
+        // 按表名筛选分表：必须在读取元数据之前完成，被排除的表一次查询都不会发。
+        if (!req.includeTables.isEmpty() || !req.excludeTables.isEmpty()) {
+            List<TableRequest> selected = new ArrayList<>(tables.size());
+            for (TableRequest table : tables) {
+                if (!req.includeTables.isEmpty() && !TablePatterns.matchesAny(table.name, req.includeTables)) {
+                    excluded.add(table.name);
+                    continue;
+                }
+                if (TablePatterns.excluded(table.name, req.excludeTables)) {
+                    excluded.add(table.name);
+                    continue;
+                }
+                selected.add(table);
+            }
+            if (selected.isEmpty()) {
+                throw new ExportException("按表名筛选后没有剩下任何表，请检查 includeTables/excludeTables");
+            }
+            tables = selected;
         }
-        if (tables.isEmpty()) {
-            throw new ExportException("数据库 " + req.source.database + " 中没有可导出的表");
+        // 全局条件在解析出最终表清单之后统一合并，这样「导出全部表」也能生效。
+        if (req.filter != null && !req.filter.isEmpty()) {
+            for (TableRequest table : tables) {
+                req.filter.applyTo(table);
+            }
         }
         return tables;
     }
 
-    private Map<String, TableMeta> loadMetadata(MySqlSource source, List<TableRequest> requests) throws SQLException {
-        Map<String, TableMeta> metas = new LinkedHashMap<>();
+    private Map<String, TableMeta> loadMetadata(MySqlSource source, List<TableRequest> requests,
+                                                ProgressListener listener) throws SQLException {
+        List<String> names = new ArrayList<>();
         for (TableRequest table : requests) {
-            if (metas.containsKey(table.name)) {
-                continue;
+            if (table.name != null && !table.name.isBlank() && !names.contains(table.name)) {
+                names.add(table.name);
             }
-            try {
-                metas.put(table.name, source.loadTable(source.database(), table.name));
-            } catch (SQLException e) {
-                throw new ExportException("读取表结构失败 " + table.name + ": " + e.getMessage(), e);
+        }
+        Map<String, TableMeta> loaded;
+        try {
+            // One round of batched queries instead of five queries per table.
+            loaded = source.loadTables(source.database(), names);
+        } catch (SQLException e) {
+            throw new ExportException("读取表结构失败: " + e.getMessage(), e);
+        }
+        Map<String, TableMeta> byLowerName = new HashMap<>();
+        for (TableMeta meta : loaded.values()) {
+            byLowerName.put(meta.name.toLowerCase(Locale.ROOT), meta);
+        }
+        Map<String, TableMeta> metas = new LinkedHashMap<>();
+        int total = names.size();
+        int done = 0;
+        for (String name : names) {
+            TableMeta meta = loaded.get(name);
+            if (meta == null) {
+                meta = byLowerName.get(name.toLowerCase(Locale.ROOT));
+            }
+            if (meta == null) {
+                throw new ExportException("表不存在或不是基础表: " + source.database() + "." + name);
+            }
+            metas.put(name, meta);
+            done++;
+            if (listener != null) {
+                listener.onTableCount(done, total);
             }
         }
         return metas;
@@ -499,6 +602,9 @@ public final class ExportService {
         }
         if (request.output == null) {
             request.output = new OutputOptions();
+        }
+        if (request.filter == null) {
+            request.filter = new FilterOptions();
         }
         if (request.tables == null) {
             request.tables = new ArrayList<>();

@@ -24,6 +24,10 @@ public final class ExportResult {
     public int verifiedTables;
     public int mismatchedTables;
     public int unverifiedTables;
+    /** Tables dropped because the global WHERE referenced a column they do not have. */
+    public List<String> skippedTables = new ArrayList<>();
+    /** Tables dropped by the name include/exclude patterns (shard tables). */
+    public List<String> excludedTables = new ArrayList<>();
     /** SHA-256 of the generated file; only set for single-file exports. */
     public String sha256 = "";
     /** SHA-256 per generated file (single-file and per-table exports). */

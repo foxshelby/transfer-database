@@ -15,6 +15,7 @@ import java.sql.SQLException;
 import java.sql.Statement;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
@@ -22,8 +23,13 @@ import java.util.Map;
 /** Reads schema metadata and streams rows from a MySQL server. */
 public final class MySqlSource implements AutoCloseable {
 
+    /** Table names per {@code IN (...)} batch; 500 keeps the statement well under max_allowed_packet. */
+    private static final int NAME_CHUNK = 500;
+
     private final SourceConfig config;
     private Connection metadataConnection;
+    /** Reused by every {@link #openRows} call: a fresh connection per table is pure latency. */
+    private Connection streamingConnection;
 
     public MySqlSource(SourceConfig config) {
         if (config == null) {
@@ -103,180 +109,226 @@ public final class MySqlSource implements AutoCloseable {
     }
 
     public List<TableMeta> loadAllTables(String schema) throws SQLException {
-        List<TableMeta> tables = new ArrayList<>();
-        for (String name : listTables(schema)) {
-            tables.add(loadTable(schema, name));
+        return new ArrayList<>(loadTables(schema, listTables(schema)).values());
+    }
+
+    /**
+     * Loads metadata for many tables at once: four {@code information_schema} queries per chunk of
+     * table names instead of five queries per table. Round trips dominate on a remote server, so a
+     * 1900-table schema drops from ~9500 queries to a few dozen.
+     */
+    public Map<String, TableMeta> loadTables(String schema, List<String> names) throws SQLException {
+        Map<String, TableMeta> metas = new LinkedHashMap<>();
+        if (names == null || names.isEmpty()) {
+            return metas;
         }
-        return tables;
+        List<String> unique = new ArrayList<>(new LinkedHashSet<>(names));
+        for (int from = 0; from < unique.size(); from += NAME_CHUNK) {
+            List<String> chunk = unique.subList(from, Math.min(unique.size(), from + NAME_CHUNK));
+            String in = placeholders(chunk.size());
+            loadBaseRows(schema, chunk, in, metas);
+            loadColumnRows(schema, chunk, in, metas);
+            loadIndexRows(schema, chunk, in, metas);
+            loadForeignKeyRows(schema, chunk, in, metas);
+        }
+        for (TableMeta meta : metas.values()) {
+            for (ColumnMeta column : meta.columns) {
+                if (column.isAutoIncrement()) {
+                    meta.hasAutoIncrement = true;
+                }
+            }
+            if (meta.primaryKey.isEmpty()) {
+                // STATISTICS can be unavailable on restricted accounts; COLUMN_KEY is the fallback.
+                for (ColumnMeta column : meta.columns) {
+                    if ("PRI".equals(column.columnKey)) {
+                        meta.primaryKey.add(column.name);
+                    }
+                }
+            }
+        }
+        return metas;
     }
 
     public TableMeta loadTable(String schema, String table) throws SQLException {
-        TableMeta meta = new TableMeta();
-        meta.name = table;
-        String sql = "SELECT ENGINE, TABLE_COMMENT, TABLE_ROWS FROM information_schema.TABLES "
-                + "WHERE TABLE_SCHEMA = ? AND TABLE_NAME = ? AND TABLE_TYPE = 'BASE TABLE'";
-        try (PreparedStatement statement = connection().prepareStatement(sql)) {
-            statement.setString(1, schema);
-            statement.setString(2, table);
-            try (ResultSet rs = statement.executeQuery()) {
-                if (!rs.next()) {
-                    throw new IllegalArgumentException("表不存在或不是基础表: " + schema + "." + table);
-                }
-                meta.engine = rs.getString("ENGINE");
-                meta.comment = rs.getString("TABLE_COMMENT");
-                meta.estimatedRows = rs.getLong("TABLE_ROWS");
-            }
+        TableMeta meta = loadTables(schema, List.of(table)).get(table);
+        if (meta == null) {
+            throw new IllegalArgumentException("表不存在或不是基础表: " + schema + "." + table);
         }
-        meta.columns.addAll(loadColumns(schema, table));
-        for (ColumnMeta column : meta.columns) {
-            if (column.isAutoIncrement()) {
-                meta.hasAutoIncrement = true;
-            }
-            if ("PRI".equals(column.columnKey)) {
-                // Primary key order comes from STATISTICS below; this list is only a fallback.
-            }
-        }
-        meta.primaryKey.addAll(loadPrimaryKey(schema, table));
-        if (meta.primaryKey.isEmpty()) {
-            for (ColumnMeta column : meta.columns) {
-                if ("PRI".equals(column.columnKey)) {
-                    meta.primaryKey.add(column.name);
-                }
-            }
-        }
-        meta.indexes.addAll(loadIndexes(schema, table));
-        meta.foreignKeys.addAll(loadForeignKeys(schema, table));
         return meta;
     }
 
-    private List<ColumnMeta> loadColumns(String schema, String table) throws SQLException {
-        List<ColumnMeta> columns = new ArrayList<>();
-        String sql = "SELECT COLUMN_NAME, DATA_TYPE, COLUMN_TYPE, CHARACTER_MAXIMUM_LENGTH, "
+    private static String placeholders(int count) {
+        StringBuilder sql = new StringBuilder(count * 2);
+        for (int i = 0; i < count; i++) {
+            sql.append(i == 0 ? "?" : ",?");
+        }
+        return sql.toString();
+    }
+
+    private static void bindNames(PreparedStatement statement, String schema, List<String> names)
+            throws SQLException {
+        statement.setString(1, schema);
+        for (int i = 0; i < names.size(); i++) {
+            statement.setString(2 + i, names.get(i));
+        }
+    }
+
+    private void loadBaseRows(String schema, List<String> names, String in, Map<String, TableMeta> metas)
+            throws SQLException {
+        String sql = "SELECT TABLE_NAME, ENGINE, TABLE_COMMENT, TABLE_ROWS FROM information_schema.TABLES "
+                + "WHERE TABLE_SCHEMA = ? AND TABLE_TYPE = 'BASE TABLE' AND TABLE_NAME IN (" + in + ")";
+        try (PreparedStatement statement = connection().prepareStatement(sql)) {
+            bindNames(statement, schema, names);
+            try (ResultSet rs = statement.executeQuery()) {
+                while (rs.next()) {
+                    TableMeta meta = new TableMeta();
+                    meta.name = rs.getString("TABLE_NAME");
+                    meta.engine = rs.getString("ENGINE");
+                    meta.comment = rs.getString("TABLE_COMMENT");
+                    meta.estimatedRows = rs.getLong("TABLE_ROWS");
+                    metas.put(meta.name, meta);
+                }
+            }
+        }
+    }
+
+    private void loadColumnRows(String schema, List<String> names, String in, Map<String, TableMeta> metas)
+            throws SQLException {
+        String sql = "SELECT TABLE_NAME, COLUMN_NAME, DATA_TYPE, COLUMN_TYPE, CHARACTER_MAXIMUM_LENGTH, "
                 + "CHARACTER_OCTET_LENGTH, NUMERIC_PRECISION, NUMERIC_SCALE, DATETIME_PRECISION, "
                 + "IS_NULLABLE, COLUMN_DEFAULT, EXTRA, GENERATION_EXPRESSION, COLUMN_COMMENT, COLUMN_KEY "
                 + "FROM information_schema.COLUMNS "
-                + "WHERE TABLE_SCHEMA = ? AND TABLE_NAME = ? ORDER BY ORDINAL_POSITION";
+                + "WHERE TABLE_SCHEMA = ? AND TABLE_NAME IN (" + in + ") "
+                + "ORDER BY TABLE_NAME, ORDINAL_POSITION";
         try (PreparedStatement statement = connection().prepareStatement(sql)) {
-            statement.setString(1, schema);
-            statement.setString(2, table);
+            bindNames(statement, schema, names);
             try (ResultSet rs = statement.executeQuery()) {
                 while (rs.next()) {
-                    ColumnMeta column = new ColumnMeta();
-                    column.name = rs.getString("COLUMN_NAME");
-                    column.dataType = rs.getString("DATA_TYPE");
-                    column.columnType = rs.getString("COLUMN_TYPE");
-                    String type = column.type();
-                    boolean binaryType = type.equals("binary") || type.equals("varbinary")
-                            || type.equals("tinyblob") || type.equals("blob")
-                            || type.equals("mediumblob") || type.equals("longblob");
-                    long maxLength = rs.getLong(binaryType ? "CHARACTER_OCTET_LENGTH" : "CHARACTER_MAXIMUM_LENGTH");
-                    column.charLength = rs.wasNull() ? 0 : maxLength;
-                    column.precision = rs.getInt("NUMERIC_PRECISION");
-                    column.scale = rs.getInt("NUMERIC_SCALE");
-                    column.datetimePrecision = rs.getInt("DATETIME_PRECISION");
-                    column.nullable = !"NO".equalsIgnoreCase(rs.getString("IS_NULLABLE"));
-                    column.defaultValue = rs.getString("COLUMN_DEFAULT");
-                    column.extra = rs.getString("EXTRA");
-                    column.autoIncrement = column.extra != null
-                            && column.extra.toLowerCase(Locale.ROOT).contains("auto_increment");
-                    column.generationExpression = rs.getString("GENERATION_EXPRESSION");
-                    column.comment = rs.getString("COLUMN_COMMENT");
-                    column.columnKey = rs.getString("COLUMN_KEY");
-                    columns.add(column);
+                    TableMeta meta = metas.get(rs.getString("TABLE_NAME"));
+                    if (meta != null) {
+                        meta.columns.add(readColumn(rs));
+                    }
                 }
             }
         }
-        return columns;
     }
 
-    private List<String> loadPrimaryKey(String schema, String table) throws SQLException {
-        List<String> columns = new ArrayList<>();
-        String sql = "SELECT COLUMN_NAME FROM information_schema.STATISTICS "
-                + "WHERE TABLE_SCHEMA = ? AND TABLE_NAME = ? AND INDEX_NAME = 'PRIMARY' "
-                + "ORDER BY SEQ_IN_INDEX";
-        try (PreparedStatement statement = connection().prepareStatement(sql)) {
-            statement.setString(1, schema);
-            statement.setString(2, table);
-            try (ResultSet rs = statement.executeQuery()) {
-                while (rs.next()) {
-                    columns.add(rs.getString(1));
-                }
-            }
-        }
-        return columns;
+    private static ColumnMeta readColumn(ResultSet rs) throws SQLException {
+        ColumnMeta column = new ColumnMeta();
+        column.name = rs.getString("COLUMN_NAME");
+        column.dataType = rs.getString("DATA_TYPE");
+        column.columnType = rs.getString("COLUMN_TYPE");
+        String type = column.type();
+        boolean binaryType = type.equals("binary") || type.equals("varbinary")
+                || type.equals("tinyblob") || type.equals("blob")
+                || type.equals("mediumblob") || type.equals("longblob");
+        long maxLength = rs.getLong(binaryType ? "CHARACTER_OCTET_LENGTH" : "CHARACTER_MAXIMUM_LENGTH");
+        column.charLength = rs.wasNull() ? 0 : maxLength;
+        column.precision = rs.getInt("NUMERIC_PRECISION");
+        column.scale = rs.getInt("NUMERIC_SCALE");
+        column.datetimePrecision = rs.getInt("DATETIME_PRECISION");
+        column.nullable = !"NO".equalsIgnoreCase(rs.getString("IS_NULLABLE"));
+        column.defaultValue = rs.getString("COLUMN_DEFAULT");
+        column.extra = rs.getString("EXTRA");
+        column.autoIncrement = column.extra != null
+                && column.extra.toLowerCase(Locale.ROOT).contains("auto_increment");
+        column.generationExpression = rs.getString("GENERATION_EXPRESSION");
+        column.comment = rs.getString("COLUMN_COMMENT");
+        column.columnKey = rs.getString("COLUMN_KEY");
+        return column;
     }
 
-    private List<IndexMeta> loadIndexes(String schema, String table) throws SQLException {
-        Map<String, IndexMeta> indexes = new LinkedHashMap<>();
-        String sql = "SELECT INDEX_NAME, NON_UNIQUE, INDEX_TYPE, SEQ_IN_INDEX, COLUMN_NAME, SUB_PART "
+    private void loadIndexRows(String schema, List<String> names, String in, Map<String, TableMeta> metas)
+            throws SQLException {
+        String sql = "SELECT TABLE_NAME, INDEX_NAME, NON_UNIQUE, INDEX_TYPE, SEQ_IN_INDEX, COLUMN_NAME, SUB_PART "
                 + "FROM information_schema.STATISTICS "
-                + "WHERE TABLE_SCHEMA = ? AND TABLE_NAME = ? AND INDEX_NAME <> 'PRIMARY' "
-                + "ORDER BY INDEX_NAME, SEQ_IN_INDEX";
+                + "WHERE TABLE_SCHEMA = ? AND TABLE_NAME IN (" + in + ") "
+                + "ORDER BY TABLE_NAME, INDEX_NAME, SEQ_IN_INDEX";
         try (PreparedStatement statement = connection().prepareStatement(sql)) {
-            statement.setString(1, schema);
-            statement.setString(2, table);
+            bindNames(statement, schema, names);
             try (ResultSet rs = statement.executeQuery()) {
                 while (rs.next()) {
-                    String name = rs.getString("INDEX_NAME");
-                    IndexMeta index = indexes.computeIfAbsent(name, key -> {
-                        IndexMeta created = new IndexMeta();
-                        created.name = key;
-                        try {
-                            created.unique = rs.getInt("NON_UNIQUE") == 0;
-                            created.type = rs.getString("INDEX_TYPE");
-                        } catch (SQLException e) {
-                            throw new IllegalStateException(e);
-                        }
-                        return created;
-                    });
+                    TableMeta meta = metas.get(rs.getString("TABLE_NAME"));
+                    if (meta == null) {
+                        continue;
+                    }
+                    String indexName = rs.getString("INDEX_NAME");
+                    if ("PRIMARY".equals(indexName)) {
+                        // Primary key order comes from SEQ_IN_INDEX, which the ORDER BY above keeps.
+                        meta.primaryKey.add(rs.getString("COLUMN_NAME"));
+                        continue;
+                    }
+                    IndexMeta index = findOrCreateIndex(meta.indexes, indexName, rs);
                     int prefix = rs.getInt("SUB_PART");
                     Integer prefixLength = rs.wasNull() ? null : prefix;
                     index.columns.add(new IndexMeta.IndexColumn(rs.getString("COLUMN_NAME"), prefixLength));
                 }
             }
         }
-        return new ArrayList<>(indexes.values());
     }
 
-    private List<ForeignKeyMeta> loadForeignKeys(String schema, String table) throws SQLException {
-        Map<String, ForeignKeyMeta> foreignKeys = new LinkedHashMap<>();
-        String sql = "SELECT k.CONSTRAINT_NAME, k.COLUMN_NAME, k.REFERENCED_TABLE_SCHEMA, "
+    private static IndexMeta findOrCreateIndex(List<IndexMeta> indexes, String name, ResultSet rs)
+            throws SQLException {
+        for (IndexMeta index : indexes) {
+            if (index.name.equals(name)) {
+                return index;
+            }
+        }
+        IndexMeta created = new IndexMeta();
+        created.name = name;
+        created.unique = rs.getInt("NON_UNIQUE") == 0;
+        created.type = rs.getString("INDEX_TYPE");
+        indexes.add(created);
+        return created;
+    }
+
+    private void loadForeignKeyRows(String schema, List<String> names, String in, Map<String, TableMeta> metas)
+            throws SQLException {
+        String sql = "SELECT k.TABLE_NAME, k.CONSTRAINT_NAME, k.COLUMN_NAME, k.REFERENCED_TABLE_SCHEMA, "
                 + "k.REFERENCED_TABLE_NAME, k.REFERENCED_COLUMN_NAME, r.UPDATE_RULE, r.DELETE_RULE "
                 + "FROM information_schema.KEY_COLUMN_USAGE k "
                 + "JOIN information_schema.REFERENTIAL_CONSTRAINTS r "
                 + "ON r.CONSTRAINT_SCHEMA = k.CONSTRAINT_SCHEMA AND r.CONSTRAINT_NAME = k.CONSTRAINT_NAME "
                 + "AND r.TABLE_NAME = k.TABLE_NAME "
-                + "WHERE k.TABLE_SCHEMA = ? AND k.TABLE_NAME = ? AND k.REFERENCED_TABLE_NAME IS NOT NULL "
-                + "ORDER BY k.CONSTRAINT_NAME, k.ORDINAL_POSITION";
+                + "WHERE k.TABLE_SCHEMA = ? AND k.TABLE_NAME IN (" + in + ") "
+                + "AND k.REFERENCED_TABLE_NAME IS NOT NULL "
+                + "ORDER BY k.TABLE_NAME, k.CONSTRAINT_NAME, k.ORDINAL_POSITION";
         try (PreparedStatement statement = connection().prepareStatement(sql)) {
-            statement.setString(1, schema);
-            statement.setString(2, table);
+            bindNames(statement, schema, names);
             try (ResultSet rs = statement.executeQuery()) {
                 while (rs.next()) {
-                    String name = rs.getString("CONSTRAINT_NAME");
-                    ForeignKeyMeta foreignKey = foreignKeys.computeIfAbsent(name, key -> {
-                        ForeignKeyMeta created = new ForeignKeyMeta();
-                        created.name = key;
-                        try {
-                            created.referencedTable = rs.getString("REFERENCED_TABLE_NAME");
-                            created.onUpdate = rs.getString("UPDATE_RULE");
-                            created.onDelete = rs.getString("DELETE_RULE");
-                        } catch (SQLException e) {
-                            throw new IllegalStateException(e);
-                        }
-                        return created;
-                    });
+                    TableMeta meta = metas.get(rs.getString("TABLE_NAME"));
+                    if (meta == null) {
+                        continue;
+                    }
+                    ForeignKeyMeta foreignKey = findOrCreateForeignKey(meta.foreignKeys,
+                            rs.getString("CONSTRAINT_NAME"), rs);
                     foreignKey.columns.add(rs.getString("COLUMN_NAME"));
                     foreignKey.referencedColumns.add(rs.getString("REFERENCED_COLUMN_NAME"));
                 }
             }
         }
-        return new ArrayList<>(foreignKeys.values());
+    }
+
+    private static ForeignKeyMeta findOrCreateForeignKey(List<ForeignKeyMeta> foreignKeys, String name,
+                                                        ResultSet rs) throws SQLException {
+        for (ForeignKeyMeta foreignKey : foreignKeys) {
+            if (foreignKey.name.equals(name)) {
+                return foreignKey;
+            }
+        }
+        ForeignKeyMeta created = new ForeignKeyMeta();
+        created.name = name;
+        created.referencedTable = rs.getString("REFERENCED_TABLE_NAME");
+        created.onUpdate = rs.getString("UPDATE_RULE");
+        created.onDelete = rs.getString("DELETE_RULE");
+        foreignKeys.add(created);
+        return created;
     }
 
     /** Opens a dedicated streaming connection; the returned iterator owns and closes it. */
     public RowIterator openRows(TableMeta table, String schema, TableRequest request) throws SQLException {
-        Connection connection = open();
+        Connection connection = streaming();
         List<ColumnMeta> columns = selectColumns(table, request);
         StringBuilder sql = new StringBuilder("SELECT ");
         if (columns.isEmpty()) {
@@ -309,12 +361,36 @@ public final class MySqlSource implements AutoCloseable {
 
         try {
             Statement statement = connection.createStatement(ResultSet.TYPE_FORWARD_ONLY, ResultSet.CONCUR_READ_ONLY);
-            statement.setFetchSize(Integer.MIN_VALUE);
+            if (config.fetchSize > 0) {
+                // 服务端游标：每次往返取 fetchSize 行，比逐行流式快一个数量级
+                statement.setFetchSize(config.fetchSize);
+            } else {
+                statement.setFetchSize(Integer.MIN_VALUE);
+            }
             ResultSet rs = statement.executeQuery(sql.toString());
-            return new RowIterator(connection, statement, rs, columns);
+            return new RowIterator(connection, statement, rs, columns, false);
         } catch (SQLException e) {
-            connection.close();
+            // A half-broken connection would poison every following table; reopen on next use.
+            closeStreaming();
             throw e;
+        }
+    }
+
+    private Connection streaming() throws SQLException {
+        if (streamingConnection == null || streamingConnection.isClosed()) {
+            streamingConnection = open();
+        }
+        return streamingConnection;
+    }
+
+    private void closeStreaming() {
+        if (streamingConnection != null) {
+            try {
+                streamingConnection.close();
+            } catch (SQLException ignored) {
+                // ignore
+            }
+            streamingConnection = null;
         }
     }
 
@@ -367,6 +443,7 @@ public final class MySqlSource implements AutoCloseable {
 
     @Override
     public void close() {
+        closeStreaming();
         if (metadataConnection != null) {
             try {
                 metadataConnection.close();

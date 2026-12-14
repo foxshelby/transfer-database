@@ -21,6 +21,15 @@ public class SourceConfig {
     public String url = "";
     public int connectTimeoutMs = 10_000;
     public int socketTimeoutMs = 0;
+    /**
+     * 每次网络往返取多少行。0 表示沿用 Connector/J 的逐行流式模式（fetchSize=Integer.MIN_VALUE），
+     * 高延迟链路上非常慢；设置成 1000~20000 会启用服务端游标，按批读取。
+     */
+    public int fetchSize = 0;
+    /**
+     * 压缩 MySQL 协议。文本类数据通常能压到 1/5~1/10，在跨公网/低带宽链路上是最有效的单项优化。
+     */
+    public boolean compress;
 
     public SourceConfig() {
     }
@@ -47,6 +56,14 @@ public class SourceConfig {
             sb.append(encodePath(database.trim()));
         }
         Map<String, String> defaults = defaultParams();
+        if (compress) {
+            defaults.put("useCompression", "true");
+        }
+        if (fetchSize > 0) {
+            // 游标批量读取依赖服务端预编译语句
+            defaults.put("useCursorFetch", "true");
+            defaults.put("useServerPrepStmts", "true");
+        }
         String merged = mergeParams(defaults, params);
         if (!merged.isEmpty()) {
             sb.append('?').append(merged);
@@ -113,6 +130,8 @@ public class SourceConfig {
         c.url = url;
         c.connectTimeoutMs = connectTimeoutMs;
         c.socketTimeoutMs = socketTimeoutMs;
+        c.fetchSize = fetchSize;
+        c.compress = compress;
         return c;
     }
 

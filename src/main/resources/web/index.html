@@ -35,6 +35,7 @@
     <datalist id="databaseList"></datalist>
     <div class="row">
       <button id="testBtn" class="secondary">测试连接</button>
+      <label class="check"><input type="checkbox" id="compress"> 压缩传输（跨公网/低带宽建议勾选）</label>
       <span id="connMsg" class="msg"></span>
     </div>
   </section>
@@ -59,6 +60,17 @@
       <button id="loadTablesBtn" class="secondary">加载表</button>
       <label class="check"><input type="checkbox" id="allTables"> 导出全部表</label>
       <span id="tableMsg" class="msg"></span>
+    </div>
+    <div class="global-filter">
+      <label>全局 WHERE（应用到所有选中的表）<input id="globalWhere" autocomplete="off" placeholder="如 deleted_at IS NULL AND status = 'paid'"></label>
+      <label>全局 LIMIT<input id="globalLimit" type="number" min="1" autocomplete="off" placeholder="不限"></label>
+      <label>全局 ORDER BY<input id="globalOrder" autocomplete="off" placeholder="如 id DESC"></label>
+    </div>
+    <p class="hint global-hint">全局 WHERE 与单表 WHERE 用 <code>AND</code> 合并，LIMIT 取两者较小值；表里没有该列会报错，请确认字段名。</p>
+    <label class="check skip-check"><input type="checkbox" id="skipMissing"> 跳过缺少该列的表（不因个别表报错中断整次导出）</label>
+    <div class="name-filter">
+      <label>表名筛选（前缀或通配符，只显示并导出匹配的表）<input id="tableFilter" autocomplete="off" placeholder="如 bfc_ 或 *_cej，多个用逗号分隔"></label>
+      <label>排除表名（通配符，支持 ! 例外）<input id="excludeTables" autocomplete="off" placeholder="如 *_plan_*,*_qtj"></label>
     </div>
     <div id="tables" class="tables">
       <div class="empty">先连接数据库并点击「加载表」</div>
@@ -93,6 +105,10 @@
       <label>每批行数<input id="batchSize" type="number" value="500" min="1"></label>
       <label>每表最大行数<input id="maxRows" type="number" placeholder="不限" min="1"></label>
       <label>每多少行 COMMIT<input id="commitEvery" type="number" placeholder="不单独提交" min="1"></label>
+      <label>脚本编码（达梦 disql 选 GBK）<select id="encoding">
+        <option value="UTF-8">UTF-8</option>
+        <option value="GBK">GBK（达梦 disql 中文环境）</option>
+      </select></label>
     </div>
   </section>
 

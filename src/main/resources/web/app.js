@@ -1,7 +1,7 @@
 'use strict';
 
 const $ = (id) => document.getElementById(id);
-const state = { dialects: [], jobTimer: null };
+const state = { dialects: [], jobTimer: null, allTables: [], tableValues: {} };
 const STORAGE_KEY = 'transferdb.settings.v1';
 
 const opts = {
@@ -26,8 +26,48 @@ const opts = {
   schemaName: 'schemaName',
   outDir: 'outDir',
   outFile: 'outFile',
+  globalWhere: 'globalWhere',
+  globalLimit: 'globalLimit',
+  globalOrder: 'globalOrder',
+  skipMissing: 'skipMissing',
+  compress: 'compress',
+  tableFilter: 'tableFilter',
+  excludeTables: 'excludeTables',
+  encoding: 'encoding',
   allTables: 'allTables'
 };
+
+/** 逗号分隔的前缀/通配符 → 通配符列表；不带 * ? 的按前缀处理（自动补 *）。 */
+function tablePatterns() {
+  const raw = $('tableFilter').value.trim();
+  if (!raw) {
+    return [];
+  }
+  return raw.split(',').map((s) => s.trim()).filter((s) => s.length > 0)
+    .map((p) => (/[*?]/.test(p) ? p : p + '*'));
+}
+
+function globToRegex(glob) {
+  let regex = '';
+  for (const ch of glob) {
+    if (ch === '*') {
+      regex += '.*';
+    } else if (ch === '?') {
+      regex += '.';
+    } else {
+      regex += ch.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    }
+  }
+  return new RegExp('^' + regex + '$', 'i');
+}
+
+function matchesPatterns(name, patterns) {
+  return patterns.some((p) => globToRegex(p).test(name));
+}
+
+function splitPatterns(value) {
+  return value.split(',').map((s) => s.trim()).filter((s) => s.length > 0);
+}
 
 async function api(path, body) {
   const response = await fetch(path, {
@@ -65,6 +105,13 @@ function num(value) {
   return value === '' || value === null || value === undefined ? null : Number(value);
 }
 
+function formatElapsed(ms) {
+  const total = Math.max(0, Math.floor(ms / 1000));
+  const minutes = Math.floor(total / 60);
+  const seconds = total % 60;
+  return minutes > 0 ? `${minutes} 分 ${String(seconds).padStart(2, '0')} 秒` : `${seconds} 秒`;
+}
+
 function source() {
   const params = $('params').value.trim();
   const config = {
@@ -76,6 +123,9 @@ function source() {
   };
   if (params) {
     config.params = params;
+  }
+  if ($('compress').checked) {
+    config.compress = true;
   }
   return config;
 }
@@ -117,14 +167,40 @@ function buildData() {
   };
 }
 
-function buildOutput(preview) {
-  return {
+/** 全局条件：后端会把它合并进每一张表（WHERE 用 AND、LIMIT 取较小值）。 */
+function buildFilter() {
+  const filter = {};
+  const where = $('globalWhere').value.trim();
+  const orderBy = $('globalOrder').value.trim();
+  const limit = num($('globalLimit').value);
+  if (where) filter.where = where;
+  if (orderBy) filter.orderBy = orderBy;
+  if (limit && limit > 0) filter.limit = limit;
+  if ($('skipMissing').checked) filter.skipMissingColumns = true;
+  return filter;
+}
+
+function globalWhereText() {
+  return $('globalWhere').value.trim();
+}
+
+/** 全局条件变化时，把「留空则继承全局」提示同步到每一行，避免用户误判条件是否生效。 */
+function syncGlobalHints() {
+  const global = globalWhereText();
+  document.querySelectorAll('.table-row').forEach((row) => {
+    row.querySelector('.where').placeholder =
+      global ? `留空则继承全局: ${global}` : 'WHERE 条件，如 id > 100';
+  });
+}
+
+function buildOutput(preview) {  return {
     file: $('outFile').value.trim() || null,
     directory: $('outDir').value.trim() || 'exports',
     perTable: $('perTable').checked,
     gzip: $('gzip').checked,
     preview: preview === true,
-    previewLines: 400
+    previewLines: 400,
+    encoding: $('encoding').value
   };
 }
 
@@ -167,8 +243,18 @@ function buildRequest(preview) {
     includeData,
     ddl: buildDdl(),
     data: buildData(),
+    filter: buildFilter(),
+    includeTables: tablePatterns(),
+    excludeTables: splitPatterns($('excludeTables').value),
     output: buildOutput(preview)
   };
+}
+
+/** 结果卡片在长页面底部，吸底按钮条会挡住它；显式滚到视线内，否则用户以为点击没反应。 */
+function reveal(element) {
+  if (element && typeof element.scrollIntoView === 'function') {
+    element.scrollIntoView({ behavior: 'smooth', block: 'center' });
+  }
 }
 
 function setBusy(busy) {
@@ -211,23 +297,55 @@ function updateDialectDesc() {
 }
 
 function renderTables(names) {
+  state.allTables = names.slice();
+  state.tableValues = {};
+  renderFiltered();
+}
+
+/** 记住每行已填的勾选/WHERE/LIMIT/ORDER，重新渲染（筛选变化）后恢复，避免白填。 */
+function snapshotRows() {
+  document.querySelectorAll('.table-row').forEach((row) => {
+    state.tableValues[row.dataset.name] = {
+      picked: row.querySelector('.pick').checked,
+      where: row.querySelector('.where').value,
+      limit: row.querySelector('.limit').value,
+      order: row.querySelector('.order').value
+    };
+  });
+}
+
+function renderFiltered() {
+  snapshotRows();
   const container = $('tables');
-  container.innerHTML = '';
-  if (!names.length) {
-    container.innerHTML = '<div class="empty">该库没有可导出的表</div>';
+  if (!state.allTables.length) {
+    container.innerHTML = '<div class="empty">先连接数据库并点击「加载表」</div>';
     return;
   }
+  const patterns = tablePatterns();
+  const visible = patterns.length
+    ? state.allTables.filter((name) => matchesPatterns(name, patterns))
+    : state.allTables;
+
+  container.innerHTML = '';
+  if (!visible.length) {
+    container.innerHTML = '<div class="empty">没有表名匹配当前筛选</div>';
+  }
   const allChecked = $('allTables').checked;
-  names.forEach((name) => {
+  visible.forEach((name) => {
+    const saved = state.tableValues[name] || {};
     const row = document.createElement('div');
     row.className = 'table-row';
     row.dataset.name = name;
     row.innerHTML = `
-      <input type="checkbox" class="pick" checked>
+      <input type="checkbox" class="pick">
       <span class="name" title="${escapeHtml(name)}">${escapeHtml(name)}</span>
       <input class="where" placeholder="WHERE 条件，如 id > 100">
       <input class="limit" type="number" min="1" placeholder="LIMIT">
       <input class="order" placeholder="ORDER BY，如 id DESC">`;
+    row.querySelector('.pick').checked = saved.picked === undefined ? true : saved.picked;
+    row.querySelector('.where').value = saved.where || '';
+    row.querySelector('.limit').value = saved.limit || '';
+    row.querySelector('.order').value = saved.order || '';
     row.querySelector('.where').disabled = allChecked;
     row.querySelector('.limit').disabled = allChecked;
     row.querySelector('.order').disabled = allChecked;
@@ -236,6 +354,10 @@ function renderTables(names) {
     }
     container.appendChild(row);
   });
+  syncGlobalHints();
+  if (patterns.length) {
+    msg($('tableMsg'), `匹配 ${visible.length} / ${state.allTables.length} 张表`, 'ok');
+  }
 }
 
 async function testConnection() {
@@ -261,8 +383,9 @@ async function loadTables() {
     requireDatabase();
     msg($('tableMsg'), '正在读取表...');
     const data = await api('/api/tables', { source: source() });
-    renderTables((data.tables || []).map((item) => item.name));
-    msg($('tableMsg'), `共 ${data.tables.length} 张表`, 'ok');
+    const names = (data.tables || []).map((item) => item.name);
+    msg($('tableMsg'), `共 ${names.length} 张表`, 'ok');
+    renderTables(names);
   } catch (error) {
     msg($('tableMsg'), error.message, 'error');
   }
@@ -279,6 +402,8 @@ async function previewSql() {
   $('previewCard').hidden = false;
   $('preview').textContent = '正在生成预览...';
   $('previewMeta').textContent = '';
+  msg($('exportMsg'), '正在生成预览…');
+  reveal($('previewCard'));
   setBusy(true);
   try {
     const result = await api('/api/export', request);
@@ -286,6 +411,7 @@ async function previewSql() {
     $('previewMeta').textContent =
       `${result.tables} 张表 · ${result.rows} 行 · ${result.statements} 条语句` +
       (result.truncated ? ' · 预览已截断' : '');
+    msg($('exportMsg'), '预览已生成，见下方「SQL 预览」', 'ok');
   } catch (error) {
     $('preview').textContent = '';
     msg($('exportMsg'), error.message, 'error');
@@ -309,8 +435,10 @@ async function startExport() {
   $('bar').style.width = '0%';
   $('jobCard').querySelector('.progress').classList.add('indeterminate');
   msg($('jobMsg'), '任务已提交，等待执行...');
+  reveal($('jobCard'));
   try {
     const data = await api('/api/export', request);
+    msg($('exportMsg'), '任务已提交，正在导出…');
     pollJob(data.jobId);
   } catch (error) {
     setBusy(false);
@@ -324,11 +452,22 @@ function pollJob(jobId) {
   const tick = async () => {
     try {
       const job = await getJson(`/api/jobs/${jobId}`);
-      $('jobState').textContent = job.state === 'DONE' ? '完成' : job.state === 'ERROR' ? '失败' : '运行中';
+      const elapsed = job.startedAt ? formatElapsed(Date.now() - job.startedAt) : '';
+      $('jobState').textContent = job.state === 'DONE' ? '完成'
+        : job.state === 'ERROR' ? '失败'
+          : `运行中 · 已运行 ${elapsed}`;
       const progress = $('jobCard').querySelector('.progress');
       if (job.state === 'RUNNING') {
         progress.classList.add('indeterminate');
-        msg($('jobMsg'), `正在导出 ${job.table || ''} · 已写 ${job.rows} 行 · ${job.statements} 条语句`);
+        if (job.dataTotal > 0) {
+          // 正在导数据：显示当前表 + 表进度 + 已运行时长，大表扫描期间也会走秒
+          msg($('jobMsg'), `正在导出 ${job.table || ''}（第 ${job.dataDone}/${job.dataTotal} 张表）` +
+            ` · 本表已写 ${job.rows} 行 · 已运行 ${elapsed}`);
+        } else if (job.tablesTotal > 0 && !job.rows) {
+          msg($('jobMsg'), `正在读取表结构 ${job.tablesDone}/${job.tablesTotal} · 已运行 ${elapsed}`);
+        } else {
+          msg($('jobMsg'), `正在导出 ${job.table || ''} · 已写 ${job.rows} 行 · ${job.statements} 条语句 · 已运行 ${elapsed}`);
+        }
       } else {
         progress.classList.remove('indeterminate');
         $('bar').style.width = '100%';
@@ -346,16 +485,28 @@ function pollJob(jobId) {
         if (result.sha256) {
           extra += ` · SHA-256 ${result.sha256.slice(0, 12)}…`;
         }
+        if (result.excludedTables && result.excludedTables.length) {
+          extra += ` · 按名称排除 ${result.excludedTables.length} 张表`;
+        }
+        if (result.skippedTables && result.skippedTables.length) {
+          const names = result.skippedTables.slice(0, 5).join(', ');
+          extra += ` · 跳过 ${result.skippedTables.length} 张表（缺列）: ${names}` +
+            (result.skippedTables.length > 5 ? ' …' : '');
+        }
         msg($('jobMsg'),
           `完成：${result.tables} 张表 · ${result.rows} 行 · ${result.statements} 条语句 · ` +
           `${(result.bytes / 1024).toFixed(1)} KB · ${result.durationMs} ms${extra}`, 'ok');
+        msg($('exportMsg'), `导出完成 · ${(result.bytes / 1024).toFixed(1)} KB，见下方「导出进度」`, 'ok');
         $('downloadLink').href = `/api/jobs/${jobId}/download`;
         $('downloadLink').hidden = false;
+        reveal($('jobCard'));
         setBusy(false);
         return;
       }
       if (job.state === 'ERROR') {
         msg($('jobMsg'), job.error || '导出失败', 'error');
+        msg($('exportMsg'), '导出失败，原因见下方「导出进度」', 'error');
+        reveal($('jobCard'));
         setBusy(false);
         return;
       }
@@ -429,6 +580,8 @@ function bind() {
   $('previewBtn').addEventListener('click', previewSql);
   $('exportBtn').addEventListener('click', startExport);
   $('dialect').addEventListener('change', updateDialectDesc);
+  $('globalWhere').addEventListener('input', syncGlobalHints);
+  $('tableFilter').addEventListener('input', renderFiltered);
   $('allTables').addEventListener('change', () => {
     const all = $('allTables').checked;
     document.querySelectorAll('.table-row').forEach((row) => {

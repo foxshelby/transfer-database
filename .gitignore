@@ -29,6 +29,7 @@ target/
 .pgtest/
 exports/
 .tmp/
+.demo-mysql/
 .DS_Store
 
 .idea/

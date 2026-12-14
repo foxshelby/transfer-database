@@ -9,6 +9,7 @@ import io.github.foxshelby.transferdb.dialect.Dialects;
 import io.github.foxshelby.transferdb.export.ExportException;
 import io.github.foxshelby.transferdb.export.ExportResult;
 import io.github.foxshelby.transferdb.export.ExportService;
+import io.github.foxshelby.transferdb.export.ProgressListener;
 import io.github.foxshelby.transferdb.source.MySqlSource;
 
 import java.io.IOException;
@@ -185,10 +186,26 @@ public final class WebServer {
     private void runJob(Job job, ExportRequest request) {
         job.state = "RUNNING";
         try {
-            ExportResult result = new ExportService().export(request, (table, rows, statements) -> {
-                job.table = table;
-                job.rows = rows;
-                job.statements = statements;
+            ExportResult result = new ExportService().export(request, new ProgressListener() {
+                @Override
+                public void onProgress(String table, long rows, long statements) {
+                    job.table = table;
+                    job.rows = rows;
+                    job.statements = statements;
+                }
+
+                @Override
+                public void onTableCount(int done, int total) {
+                    job.tablesDone = done;
+                    job.tablesTotal = total;
+                }
+
+                @Override
+                public void onTableStart(String table, int done, int total) {
+                    job.table = table;
+                    job.dataDone = done;
+                    job.dataTotal = total;
+                }
             });
             job.result = result;
             job.rows = result.rows;
@@ -227,6 +244,10 @@ public final class WebServer {
         body.put("table", job.table);
         body.put("rows", job.rows);
         body.put("statements", job.statements);
+        body.put("tablesDone", job.tablesDone);
+        body.put("tablesTotal", job.tablesTotal);
+        body.put("dataDone", job.dataDone);
+        body.put("dataTotal", job.dataTotal);
         body.put("message", job.message);
         body.put("error", job.error);
         body.put("startedAt", job.startedAt);
@@ -344,6 +365,10 @@ public final class WebServer {
         volatile String table = "";
         volatile long rows;
         volatile long statements;
+        volatile int tablesDone;
+        volatile int tablesTotal;
+        volatile int dataDone;
+        volatile int dataTotal;
         volatile ExportResult result;
 
         Job(String id) {

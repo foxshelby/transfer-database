@@ -29,4 +29,15 @@ public class TableRequest {
     public boolean hasWhere() {
         return where != null && !where.isBlank();
     }
+
+    /** Independent copy, so global filter merging never mutates the caller's request. */
+    public TableRequest copy() {
+        TableRequest copy = new TableRequest(name);
+        copy.where = where;
+        copy.columns = columns == null ? new ArrayList<>() : new ArrayList<>(columns);
+        copy.limit = limit;
+        copy.offset = offset;
+        copy.orderBy = orderBy;
+        return copy;
+    }
 }

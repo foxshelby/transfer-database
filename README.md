@@ -21,14 +21,14 @@
 
 ## 快速开始
 
-要求：JDK 17+（无需本机安装 Maven，仓库自带 `mvnw`）。
+要求：JDK 17+ 与 Maven 3.9+（仓库没有附带 `mvnw`，直接用系统 `mvn`）。
 
 ```bash
-./mvnw -q -DskipTests package
+mvn -q -DskipTests package
 java -jar target/transfer-database.jar --help
 ```
 
-> `mvnw` 会把依赖下载到仓库内的 `.m2repo/`，不写用户目录。
+> 依赖默认下载到 `~/.m2`；想把依赖留在仓库内可加 `-Dmaven.repo.local=.m2repo`。
 
 ### 最简导出
 
@@ -108,6 +108,49 @@ java -jar target/transfer-database.jar export --config export.json
 }
 ```
 
+## Docker 运行
+
+仓库自带 [`Dockerfile`](Dockerfile)（多阶段：Maven 编译 + JRE 运行）和 [`docker-compose.yml`](docker-compose.yml)（应用 + 演示用 MySQL 8.0）。
+
+### 一键启动（应用 + 演示库）
+
+```bash
+docker compose up -d --build
+# 打开 http://127.0.0.1:8080
+```
+
+Web 界面里的源库填：主机 `mysql`、端口 `3306`、用户 `root`、密码 `root`、数据库 `demo`（`mysql` 是 compose 服务名，容器间直接解析；演示数据来自 `docker/init.sql`）。
+
+```bash
+docker compose logs -f app    # 看日志
+docker compose down           # 停止（加 -v 连演示库数据一起删）
+```
+
+### 只跑应用
+
+```bash
+docker build -t transfer-database:1.0.0 .
+docker run --rm -p 8080:8080 -v "$PWD/exports:/app/exports" transfer-database:1.0.0
+```
+
+### 容器内跑 CLI
+
+```bash
+docker run --rm transfer-database:1.0.0 dialects
+docker run --rm -v "$PWD/exports:/app/exports" -e TRANSFERDB_PASSWORD=你的密码 \
+  transfer-database:1.0.0 export --host 192.168.1.10 --user root --database demo \
+  --target postgresql --all-tables --out /app/exports/demo-pg.sql
+```
+
+密码用 `-e TRANSFERDB_PASSWORD=...` 传，避免留在命令行历史和镜像层里。
+
+### 容器注意事项
+
+- 镜像以非 root 用户（uid/gid 1001）运行，`/app/exports` 已声明为 volume，compose 挂载到宿主机 `./exports`。
+- Web 模式默认只监听 `127.0.0.1`，容器内必须 `--bind 0.0.0.0`（镜像默认命令已带上）。
+- 镜像自带 `HEALTHCHECK`（探测 `/api/dialects`）；compose 中 `app` 会等 `mysql` 健康后再启动。
+- 默认命令是 `web`，要跑别的子命令直接覆盖，例如 `docker run --rm transfer-database:1.0.0 export --help`。
+
 ## Web 界面
 
 ```bash
@@ -173,7 +216,7 @@ java -jar target/transfer-database.jar web --port 8080
 
 ## 实测验证
 
-- `./mvnw test`：28 个测试（27 个通过 + 1 个可选的真实 SQL Server 回灌测试；未设置 `TRANSFERDB_SQLSERVER_URL` 时该测试自动跳过）。
+- `mvn test`：47 个测试（46 个通过 + 1 个可选的真实 SQL Server 回灌测试；未设置 `TRANSFERDB_SQLSERVER_URL` 时该测试自动跳过）。
 - 以下 SQLite / PostgreSQL / MySQL / Oracle 四条为本轮（2026-12）用真实数据库重新执行的结果；达梦条目为此前轮次的真机结果，本轮未重跑（改动不涉及 DM 输出）。
 - **SQLite**：导出的脚本用 JDBC 执行两遍（`PRAGMA foreign_keys` 开启），4 张表 11 行、2 个外键、中文/换行/`O'Reilly`/BLOB/JSON/BIT/ENUM/日期时间逐项与源库一致，重跑仍成功。
 - **PostgreSQL 16**：把 `--target postgresql --fks --drop` 的脚本用 `psql -v ON_ERROR_STOP=1` 执行到真实 PG 16，0 错误，4 张表 11 行、2 个外键、`jsonb`/`bytea`/`bit(8)`/中文全部正确，同一脚本重跑幂等。修复了 `BIGINT UNSIGNED` 自增列与普通列类型不一致导致外键无法创建的问题。

@@ -12,20 +12,24 @@ import java.time.LocalDateTime;
 import java.time.LocalTime;
 import java.util.List;
 
-/** Forward-only row stream over one table; keeps a dedicated JDBC connection open. */
+/** Forward-only row stream over one table; keeps the JDBC connection it was given open. */
 public final class RowIterator implements AutoCloseable {
 
     private final Connection connection;
     private final Statement statement;
     private final ResultSet resultSet;
     private final List<ColumnMeta> columns;
+    /** False when the connection is shared with the next table and must survive this iterator. */
+    private final boolean ownsConnection;
     private long rowsRead;
 
-    RowIterator(Connection connection, Statement statement, ResultSet resultSet, List<ColumnMeta> columns) {
+    RowIterator(Connection connection, Statement statement, ResultSet resultSet, List<ColumnMeta> columns,
+                boolean ownsConnection) {
         this.connection = connection;
         this.statement = statement;
         this.resultSet = resultSet;
         this.columns = columns;
+        this.ownsConnection = ownsConnection;
     }
 
     public List<ColumnMeta> columns() {
@@ -157,10 +161,12 @@ public final class RowIterator implements AutoCloseable {
         } catch (SQLException ignored) {
             // ignore
         }
-        try {
-            connection.close();
-        } catch (SQLException ignored) {
-            // ignore
+        if (ownsConnection) {
+            try {
+                connection.close();
+            } catch (SQLException ignored) {
+                // ignore
+            }
         }
     }
 }

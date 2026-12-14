@@ -3,6 +3,7 @@ package io.github.foxshelby.transferdb.cli;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.SerializationFeature;
 import io.github.foxshelby.transferdb.config.ExportRequest;
+import io.github.foxshelby.transferdb.config.FilterOptions;
 import io.github.foxshelby.transferdb.config.SourceConfig;
 import io.github.foxshelby.transferdb.config.TableRequest;
 import io.github.foxshelby.transferdb.dialect.Dialect;
@@ -12,6 +13,7 @@ import io.github.foxshelby.transferdb.export.ExportResult;
 import io.github.foxshelby.transferdb.export.ExportService;
 import io.github.foxshelby.transferdb.export.ProgressListener;
 import io.github.foxshelby.transferdb.export.TableValidation;
+import io.github.foxshelby.transferdb.util.TablePatterns;
 import io.github.foxshelby.transferdb.web.WebServer;
 
 import java.io.IOException;
@@ -68,6 +70,7 @@ public class Cli {
         boolean allTables = false;
         boolean previewRequested = false;
         boolean previewSet = false;
+        boolean dryRun = false;
 
         for (int i = 0; i < args.length; i++) {
             String arg = args[i];
@@ -92,6 +95,12 @@ public class Cli {
                     break;
                 case "--params":
                     source.params = value(args, ++i, arg);
+                    break;
+                case "--fetch-size":
+                    source.fetchSize = Integer.parseInt(value(args, ++i, arg));
+                    break;
+                case "--compress":
+                    source.compress = true;
                     break;
                 case "--target", "--dialect":
                     request.dialect = value(args, ++i, arg);
@@ -124,6 +133,30 @@ public class Cli {
                     break;
                 case "--order-by":
                     requireCurrent(current, arg).orderBy = value(args, ++i, arg);
+                    break;
+                case "--where-all":
+                    request.filter.where = value(args, ++i, arg);
+                    break;
+                case "--order-by-all":
+                    request.filter.orderBy = value(args, ++i, arg);
+                    break;
+                case "--limit-all":
+                    request.filter.limit = Long.parseLong(value(args, ++i, arg));
+                    break;
+                case "--offset-all":
+                    request.filter.offset = Long.parseLong(value(args, ++i, arg));
+                    break;
+                case "--skip-missing-columns":
+                    request.filter.skipMissingColumns = true;
+                    break;
+                case "--include-tables":
+                    request.includeTables = TablePatterns.split(value(args, ++i, arg));
+                    break;
+                case "--exclude-tables":
+                    request.excludeTables = TablePatterns.split(value(args, ++i, arg));
+                    break;
+                case "--dry-run":
+                    dryRun = true;
                     break;
                 case "--ddl":
                     request.includeDdl = true;
@@ -194,6 +227,9 @@ public class Cli {
                 case "--gzip":
                     request.output.gzip = true;
                     break;
+                case "--encoding":
+                    request.output.encoding = value(args, ++i, arg);
+                    break;
                 case "--preview":
                     previewRequested = true;
                     previewSet = true;
@@ -233,10 +269,37 @@ public class Cli {
         }
         request.validate();
 
+        if (dryRun) {
+            List<String> names = new ExportService().previewTableNames(request);
+            System.out.printf("按当前筛选条件将导出 %d 张表%n", names.size());
+            int shown = Math.min(60, names.size());
+            for (int i = 0; i < shown; i++) {
+                System.out.println("  " + names.get(i));
+            }
+            if (names.size() > shown) {
+                System.out.printf("  ... 其余 %d 张%n", names.size() - shown);
+            }
+            return 0;
+        }
+
         ExportService service = new ExportService();
-        ProgressListener listener = quiet ? null : (table, rows, statements) -> {
-            if (rows % 5000 == 0) {
-                System.out.printf("  表 %s: %,d 行...%n", table, rows);
+        ProgressListener listener = quiet ? null : new ProgressListener() {
+            @Override
+            public void onProgress(String table, long rows, long statements) {
+                if (rows > 0 && rows % 5000 == 0) {
+                    System.out.printf("  表 %s: %,d 行...%n", table, rows);
+                }
+            }
+
+            /**
+             * 纯 DDL 导出（--no-data）不会产生行级进度，几千张表时会长时间没有任何输出；
+             * 每 100 张表打一行，至少能看出还在动。
+             */
+            @Override
+            public void onTableCount(int done, int total) {
+                if (total > 50 && (done % 100 == 0 || done == total)) {
+                    System.out.printf("  读取表结构 %d/%d ...%n", done, total);
+                }
             }
         };
         ExportResult result = service.export(request, listener);
@@ -251,6 +314,7 @@ public class Cli {
                 System.err.printf("预览: %d 张表, %,d 行, %,d 条语句%n",
                         result.tables, result.rows, result.statements);
             }
+            printSkipped(result);
             return;
         }
         System.out.printf("导出完成: %d 张表, %,d 行数据, %,d 条语句, %s, %,d ms%n",
@@ -278,6 +342,20 @@ public class Cli {
         if (result.sha256 != null && !result.sha256.isBlank()) {
             System.out.println("SHA-256: " + result.sha256);
         }
+        printSkipped(result);
+    }
+
+    private void printSkipped(ExportResult result) {
+        printTableList(result.excludedTables, "跳过 %d 张表（按名称排除）: %s%s%n");
+        printTableList(result.skippedTables, "跳过 %d 张表（缺少全局 WHERE 中的列）: %s%s%n");
+    }
+
+    private void printTableList(java.util.List<String> tables, String format) {
+        if (tables.isEmpty()) {
+            return;
+        }
+        String preview = String.join(", ", tables.subList(0, Math.min(20, tables.size())));
+        System.out.printf(format, tables.size(), preview, tables.size() > 20 ? " ..." : "");
     }
 
     private int dialects() {
@@ -324,6 +402,9 @@ public class Cli {
                 }
                 request = mapper.readValue(Path.of(args[i + 1]).toFile(), ExportRequest.class);
             }
+        }
+        if (request.filter == null) {
+            request.filter = new FilterOptions();
         }
         return request;
     }
@@ -387,11 +468,20 @@ public class Cli {
                 连接:
                   --host --port --user --password --database --params "k=v&k=v"
                   （密码也可用环境变量 TRANSFERDB_PASSWORD）
+                  --compress                 压缩 MySQL 协议，跨公网/低带宽时通常快 2~4 倍
+                  --fetch-size N             服务端游标每次取 N 行（默认逐行流式）
 
                 表与过滤（--table 可重复/逗号分隔，后续 --where/--limit/--offset/--columns/--order-by 作用于最近一张表）:
                   --table 表名 --all-tables
+                  --include-tables "*_cej"   只导出名字匹配的表（通配符，逗号分隔）
+                  --exclude-tables "*_qtj,*_tx"  跳过名字匹配的表（分表场景：被跳过的表完全不查）
+                  --dry-run                  只打印将导出哪些表，不导出任何数据
                   --where "id > 100 AND created_at >= '2024-01-01'"
                   --limit N --offset N --order-by "id DESC" --columns "id,name"
+
+                全表统一条件（对本次导出的每张表都生效，与单表条件 AND 合并）:
+                  --where-all "deleted_at IS NULL" --limit-all N --offset-all N --order-by-all "id DESC"
+                  --skip-missing-columns     跳过缺少全局 WHERE 所引用列的表，而不是整次导出报错
 
                 导出内容:
                   --target mysql|postgresql|kingbase|oracle|sqlserver|sqlite|dm
@@ -405,6 +495,7 @@ public class Cli {
 
                 输出:
                   --out 文件.sql --out-dir exports --per-table --gzip --preview [行数] --quiet
+                  --encoding GBK             脚本文件编码（默认 UTF-8；达梦 disql 在中文环境需 GBK）
 
                 示例:
                   transferdb export --host 127.0.0.1 --user root --password root --database demo \\

@@ -1,0 +1,11 @@
+# 构建镜像不需要的东西，排除掉可以加快上下文传输
+.git
+.gitignore
+.idea
+target
+.tmp
+exports
+.demo-mysql
+.m2repo
+*.md
+LICENSE
