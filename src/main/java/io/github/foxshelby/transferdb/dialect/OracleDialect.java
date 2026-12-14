@@ -195,7 +195,7 @@ public final class OracleDialect extends AbstractDialect {
             case "multilinestring":
             case "multipolygon":
             case "geometrycollection":
-                return "BLOB";
+                return options.geometryAsText ? "CLOB" : "BLOB";
             case "date":
                 return "DATE";
             case "datetime":

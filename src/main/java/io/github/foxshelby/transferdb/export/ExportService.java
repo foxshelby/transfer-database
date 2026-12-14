@@ -70,6 +70,8 @@ public final class ExportService {
             result.excludedTables.addAll(excluded);
             Map<String, TableMeta> metas = loadMetadata(source, requests, listener);
             String schema = schema(req);
+            // 几何列按 WKT 文本导出时，DDL 侧也要用文本类型
+            req.ddl.geometryAsText = req.geometryAsWkt();
             if (req.filter != null && req.filter.skipMissingColumns) {
                 List<String> skipped = new ArrayList<>();
                 requests = MissingColumnFilter.apply(requests, metas, req.filter.where, skipped);
@@ -124,7 +126,7 @@ public final class ExportService {
         Path file = outputFile(req, null);
         Files.createDirectories(file.toAbsolutePath().getParent());
         long statementCount;
-        try (OutputStream stream = openStream(file);
+        try (OutputStream stream = openScriptStream(req, file);
              Writer writer = new BufferedWriter(new OutputStreamWriter(stream, charset(req.output)))) {
             SqlScriptWriter sql = new SqlScriptWriter(writer);
             header(sql, req, dialect, schema, requests.size());
@@ -159,7 +161,7 @@ public final class ExportService {
             TableMeta meta = metas.get(tableRequest.name);
             Path file = outputFile(req, String.format("%02d-%s", i + 1, Naming.fileSafe(meta.name)));
             Files.createDirectories(file.toAbsolutePath().getParent());
-            try (OutputStream stream = openStream(file);
+            try (OutputStream stream = openScriptStream(req, file);
                  Writer writer = new BufferedWriter(new OutputStreamWriter(stream, charset(req.output)))) {
                 SqlScriptWriter sql = new SqlScriptWriter(writer);
                 long rowsBefore = result.rows;
@@ -334,7 +336,8 @@ public final class ExportService {
             }
             long cap = data.maxRowsPerTable == null ? rowCap : Math.min(rowCap, data.maxRowsPerTable);
             // The target schema name (--schema) must never leak into source-side reads.
-            try (RowIterator iterator = source.openRows(meta, req.source.database, tableRequest)) {
+            try (RowIterator iterator = source.openRows(meta, req.source.database, tableRequest,
+                    req.geometryAsWkt())) {
                 long rows = DataGenerator.write(sql, iterator, meta, schema, dialect, req, cap, listener);
                 result.rows += rows;
                 if (data.verify && !req.output.preview) {
@@ -433,7 +436,8 @@ public final class ExportService {
         sql.comment("源数据库: " + req.source.database + " @ " + req.source.host + ":" + req.source.port);
         sql.comment("目标方言: " + dialect.label() + " (" + dialect.id() + ")");
         sql.comment("目标 Schema: " + schema);
-        sql.comment("文件编码: " + (req.output.encoding == null ? "UTF-8" : req.output.encoding));
+        sql.comment("文件编码: " + (req.output.encoding == null ? "UTF-8" : req.output.encoding)
+                + (shouldWriteBom(req, charset(req.output)) ? "（含 BOM）" : ""));
         sql.comment("表数量: " + tables);
         sql.comment("导出时间: " + LocalDateTime.now().format(DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss")));
         sql.comment("工具版本: 1.0.0");
@@ -454,6 +458,27 @@ public final class ExportService {
         } catch (Exception e) {
             throw new ExportException("不支持的输出编码: " + name);
         }
+    }
+
+    /**
+     * 达梦 disql 只有看到 UTF-8 BOM 才按 UTF-8 解析脚本，否则按 GBK 解释，中文会把结尾引号
+     * 吞掉并报 [-70037]。因此目标为 dm 时默认写 BOM；GBK 编码不需要 BOM。
+     */
+    private static boolean shouldWriteBom(ExportRequest req, Charset charset) {
+        OutputOptions output = req.output;
+        if (output != null && output.bom != null) {
+            return output.bom;
+        }
+        boolean utf8 = "UTF-8".equalsIgnoreCase(charset.name());
+        return utf8 && "dm".equalsIgnoreCase(req.dialect);
+    }
+
+    private OutputStream openScriptStream(ExportRequest req, Path file) throws IOException {
+        OutputStream stream = openStream(file);
+        if (shouldWriteBom(req, charset(req.output))) {
+            stream.write(new byte[]{(byte) 0xEF, (byte) 0xBB, (byte) 0xBF});
+        }
+        return stream;
     }
 
     private Path outputFile(ExportRequest req, String tableFragment) {

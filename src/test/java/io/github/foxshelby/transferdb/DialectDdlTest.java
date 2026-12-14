@@ -100,7 +100,9 @@ class DialectDdlTest {
         String ddl = createTable(Dialects.get("dm"));
         assertTrue(ddl.contains("\"orders\""), ddl);
         assertTrue(ddl.contains("IDENTITY(1,1)"), ddl);
-        assertTrue(ddl.contains("NUMBER(19)"), ddl);
+        // DM 的 IDENTITY 列必须是整型：NUMBER(p) IDENTITY 会报 [-2713]
+        assertTrue(ddl.contains("BIGINT"), ddl);
+        assertTrue(!ddl.contains("NUMBER(19)"), ddl);
     }
 
     @Test

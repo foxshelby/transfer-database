@@ -328,17 +328,40 @@ public final class MySqlSource implements AutoCloseable {
 
     /** Opens a dedicated streaming connection; the returned iterator owns and closes it. */
     public RowIterator openRows(TableMeta table, String schema, TableRequest request) throws SQLException {
+        return openRows(table, schema, request, false);
+    }
+
+    /**
+     * @param geometryAsText 几何列改用 {@code ST_AsText(...)} 读出 WKT 文本，
+     *                       此时返回的列元数据也是文本副本，字面量按字符串生成
+     */
+    public RowIterator openRows(TableMeta table, String schema, TableRequest request, boolean geometryAsText)
+            throws SQLException {
         Connection connection = streaming();
-        List<ColumnMeta> columns = selectColumns(table, request);
+        List<ColumnMeta> selected = selectColumns(table, request);
+        List<ColumnMeta> columns = selected;
+        if (geometryAsText) {
+            columns = new ArrayList<>(selected.size());
+            for (ColumnMeta column : selected) {
+                columns.add(column.isGeometry() ? column.asTextColumn() : column);
+            }
+        }
         StringBuilder sql = new StringBuilder("SELECT ");
-        if (columns.isEmpty()) {
+        if (selected.isEmpty()) {
             sql.append('*');
         } else {
-            for (int i = 0; i < columns.size(); i++) {
+            for (int i = 0; i < selected.size(); i++) {
                 if (i > 0) {
                     sql.append(", ");
                 }
-                sql.append('`').append(columns.get(i).name.replace("`", "``")).append('`');
+                ColumnMeta column = selected.get(i);
+                String quoted = '`' + column.name.replace("`", "``") + '`';
+                if (geometryAsText && column.isGeometry()) {
+                    // 由 MySQL 负责 SRID+WKB → WKT，避免在客户端实现几何解析
+                    sql.append("ST_AsText(").append(quoted).append(") AS ").append(quoted);
+                } else {
+                    sql.append(quoted);
+                }
             }
         }
         sql.append(" FROM `").append(schema.replace("`", "``")).append("`.`")

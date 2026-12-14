@@ -20,6 +20,11 @@ public class ExportRequest {
     public List<String> includeTables = new ArrayList<>();
     /** 名字匹配这些通配符的表直接跳过（如分表 {@code *_qtj}、{@code *_tx}）。 */
     public List<String> excludeTables = new ArrayList<>();
+    /**
+     * 几何列的导出格式：{@code mysql}（默认，原始 SRID+WKB 字节，写入二进制列）
+     * 或 {@code wkt}（用 MySQL 的 ST_AsText 转成可读文本，写入文本列）。
+     */
+    public String geometryFormat = "mysql";
 
     /** Export schema (CREATE TABLE ...) statements. */
     public boolean includeDdl = true;
@@ -82,5 +87,18 @@ public class ExportRequest {
         if (excludeTables == null) {
             excludeTables = new ArrayList<>();
         }
+        if (geometryFormat == null || geometryFormat.isBlank()) {
+            geometryFormat = "mysql";
+        }
+        geometryFormat = geometryFormat.trim().toLowerCase(java.util.Locale.ROOT);
+        if (!geometryFormat.equals("mysql") && !geometryFormat.equals("wkt")
+                && !geometryFormat.equals("raw") && !geometryFormat.equals("wkb")) {
+            throw new IllegalArgumentException("geometryFormat 只支持 mysql(wkb) 或 wkt");
+        }
+    }
+
+    /** 几何列是否按 WKT 文本导出。 */
+    public boolean geometryAsWkt() {
+        return "wkt".equalsIgnoreCase(geometryFormat);
     }
 }

@@ -207,7 +207,7 @@ public final class SqlServerDialect extends AbstractDialect {
             case "multilinestring":
             case "multipolygon":
             case "geometrycollection":
-                return "varbinary(max)";
+                return options.geometryAsText ? "nvarchar(max)" : "varbinary(max)";
             case "date":
                 return "date";
             case "datetime":

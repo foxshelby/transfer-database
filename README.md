@@ -242,6 +242,9 @@ java -jar target/transfer-database.jar web --port 8080
 - `--fks` 生成的外键 `ALTER TABLE` 统一放在数据之后（DM/Oracle 建外键不要求数据先存在，但这样能避免建表顺序或数据引用导致的中断）。
 - `--per-table` 按外键依赖输出 `01-xxx.sql`、`02-xxx.sql`……，外键语句放在最后一个文件的数据之后；请按文件名顺序执行。
 - **达梦 DM8**：脚本请用 disql（或 DM 管理工具）执行；`CREATE SCHEMA` 语句在脚本中自带 `/` 块结束符，缺少它 disql 会报 `The script file is not complete`。
+- **达梦 DM8 与中文编码**：disql 读脚本文件时默认按 GBK 解析，UTF-8 文件里的中文会把结尾引号吞掉，报 `[-70037] String not integrated`。目标方言为 `dm` 且编码为 UTF-8 时本工具会自动在文件开头写 UTF-8 BOM（disql 见到 BOM 即按 UTF-8 解析）；也可用 `--encoding GBK` 直接输出 GBK 脚本（此时不写 BOM）。实测 1908 表 DDL（10,280 条语句）带 BOM 导入 0 错误。
+- **达梦 DM8 与 geom 字段**：DM8 没有原生 `GEOMETRY` 类型，默认把 `geometry/point/linestring/polygon` 等列映射为 `BLOB`，写入 MySQL 的原始几何字节（4 字节 SRID + WKB），几何信息不丢失但不具备空间查询能力。DM 单条 SQL 字面量上限约 65535 字符（`HEXTORAW` 每字节占两个字符），因此二进制/文本超过 16000 字节的行会自动改用 PL/SQL + `DBMS_LOB.WRITEAPPEND` 分块写入，避免 `[-6108] String truncated`。实测 24 KB 多边形 + 30,000 字符文本导入 0 错误、长度逐字节一致。
+- **geom 导出为 WKT 文本**：加 `--geometry-format wkt`（网页「geom 列格式」下拉同项）后，几何列改用 MySQL 的 `ST_AsText(...)` 读出 WKT，列类型自动变成文本（DM/Oracle 为 `CLOB`，PostgreSQL 为 `text`，SQL Server 为 `nvarchar(max)`，SQLite 为 `TEXT`，MySQL 为 `longtext`）。适合需要在目标库直接阅读/比对几何的场景；WKT 是文本，超大几何会走 CLOB 分块写入。实测 30,408 字符的多边形导入 DM 后 `DBMS_LOB.GETLENGTH` 与源库 `ST_AsText` 完全一致。
 - **达梦 DM8**：`VARCHAR(n)` 默认按**字节**计（`LENGTH_IN_CHAR=0` 的实例），MySQL 按字符计；接近列宽上限的中文/emoji 文本可能报 `Column ... out of length`，必要时建库时设 `LENGTH_IN_CHAR=1` 或自行扩宽。
 - **达梦 DM8**：MySQL 的 `DEFAULT ''` 不会出现在 DM DDL 中（DM 中 `''` 等价 NULL），数据本身照常插入。
 - **达梦 DM8**：`SET IDENTITY_INSERT` 显式插入自增值后，identity 计数器会被推进到最大值+1，需要「原样重置」时请先 `TRUNCATE` 或用 `ALTER TABLE ... ALTER COLUMN ... SET INCREMENT` 调整。

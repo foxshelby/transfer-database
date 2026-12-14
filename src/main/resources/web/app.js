@@ -34,6 +34,7 @@ const opts = {
   tableFilter: 'tableFilter',
   excludeTables: 'excludeTables',
   encoding: 'encoding',
+  geometryFormat: 'geometryFormat',
   allTables: 'allTables'
 };
 
@@ -246,6 +247,7 @@ function buildRequest(preview) {
     filter: buildFilter(),
     includeTables: tablePatterns(),
     excludeTables: splitPatterns($('excludeTables').value),
+    geometryFormat: $('geometryFormat').value,
     output: buildOutput(preview)
   };
 }

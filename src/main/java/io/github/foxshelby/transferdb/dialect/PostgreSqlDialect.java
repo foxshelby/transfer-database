@@ -126,7 +126,7 @@ public class PostgreSqlDialect extends AbstractDialect {
             case "multilinestring":
             case "multipolygon":
             case "geometrycollection":
-                return "bytea";
+                return options.geometryAsText ? "text" : "bytea";
             case "date":
                 return "date";
             case "datetime":

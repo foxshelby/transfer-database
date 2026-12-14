@@ -149,6 +149,9 @@ public class Cli {
                 case "--skip-missing-columns":
                     request.filter.skipMissingColumns = true;
                     break;
+                case "--geometry-format":
+                    request.geometryFormat = value(args, ++i, arg);
+                    break;
                 case "--include-tables":
                     request.includeTables = TablePatterns.split(value(args, ++i, arg));
                     break;
@@ -229,6 +232,12 @@ public class Cli {
                     break;
                 case "--encoding":
                     request.output.encoding = value(args, ++i, arg);
+                    break;
+                case "--bom":
+                    request.output.bom = true;
+                    break;
+                case "--no-bom":
+                    request.output.bom = false;
                     break;
                 case "--preview":
                     previewRequested = true;
@@ -488,6 +497,7 @@ public class Cli {
                   --ddl / --no-ddl           是否生成建表语句（默认生成）
                   --data / --no-data         是否导出数据（默认导出）
                   --drop --no-indexes --fks --no-comments --schema NAME --no-create-schema --if-not-exists
+                  --geometry-format mysql|wkt   geom 列导出格式：原始字节（默认）或 WKT 文本
 
                 数据选项:
                   --batch-size 500 --max-rows N --commit-every N --no-transaction

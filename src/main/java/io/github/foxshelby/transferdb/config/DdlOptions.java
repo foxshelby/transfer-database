@@ -18,4 +18,6 @@ public class DdlOptions {
     public boolean ifNotExists = false;
     /** Also emit COMMENT ON statements for MySQL-style inline comments. */
     public boolean inlineColumnComments = true;
+    /** 几何列以 WKT 文本导出：列类型用文本类型而不是二进制类型（由 ExportRequest.geometryFormat 推导）。 */
+    public boolean geometryAsText = false;
 }

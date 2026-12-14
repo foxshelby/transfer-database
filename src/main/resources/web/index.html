@@ -105,6 +105,10 @@
       <label>每批行数<input id="batchSize" type="number" value="500" min="1"></label>
       <label>每表最大行数<input id="maxRows" type="number" placeholder="不限" min="1"></label>
       <label>每多少行 COMMIT<input id="commitEvery" type="number" placeholder="不单独提交" min="1"></label>
+      <label>geom 列格式<select id="geometryFormat">
+        <option value="mysql">原始几何字节（默认）</option>
+        <option value="wkt">WKT 文本（可读，达梦用 CLOB）</option>
+      </select></label>
       <label>脚本编码（达梦 disql 选 GBK）<select id="encoding">
         <option value="UTF-8">UTF-8</option>
         <option value="GBK">GBK（达梦 disql 中文环境）</option>

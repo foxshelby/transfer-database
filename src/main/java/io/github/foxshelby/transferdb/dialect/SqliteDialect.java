@@ -95,6 +95,15 @@ public final class SqliteDialect extends AbstractDialect {
             case "timestamp":
             case "time":
                 return "TEXT";
+            case "geometry":
+            case "point":
+            case "linestring":
+            case "polygon":
+            case "multipoint":
+            case "multilinestring":
+            case "multipolygon":
+            case "geometrycollection":
+                return options.geometryAsText ? "TEXT" : "BLOB";
             default:
                 return "BLOB";
         }

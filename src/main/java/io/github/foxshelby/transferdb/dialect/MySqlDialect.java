@@ -70,6 +70,10 @@ public final class MySqlDialect extends AbstractDialect {
 
     @Override
     public String columnType(ColumnMeta column, DdlOptions options) {
+        if (column.isGeometry() && options.geometryAsText) {
+            // WKT 文本落进 MySQL 时不能再声明成 geometry 类型
+            return "longtext";
+        }
         String type = column.columnType;
         if (type == null || type.isBlank()) {
             type = column.dataType;

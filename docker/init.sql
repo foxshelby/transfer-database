@@ -1,4 +1,7 @@
 -- TransferDB 演示数据（MySQL 8）
+-- 本文件是 UTF-8：显式声明连接字符集，否则容器初始化时客户端可能按 latin1 发送，
+-- 中文会被双重编码（UTF-8 字节被当成单字节字符再编码一次）。
+SET NAMES utf8mb4;
 CREATE DATABASE IF NOT EXISTS demo CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_ai_ci;
 USE demo;
 

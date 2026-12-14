@@ -132,17 +132,22 @@ public final class DmDialect extends AbstractDialect {
         int scale = Math.max(0, column.scale);
         int charLength = (int) Math.min(1_000_000L, Math.max(1L, column.charLength));
         switch (column.type()) {
+            // DM 的 IDENTITY 列只接受整型，NUMBER(p) 会报 [-2713] Invalid identity column data type；
+            // 同时外键两端类型必须一致，所以整型统一映射成 DM 原生整型而不是 NUMBER。
             case "tinyint":
-                return "NUMBER(3)";
+                return "SMALLINT";
             case "smallint":
-                return "NUMBER(5)";
+                return "SMALLINT";
             case "mediumint":
-                return "NUMBER(8)";
+                return "INT";
             case "int":
             case "integer":
-                return "NUMBER(10)";
+                // MySQL INT UNSIGNED 上限 4294967295 超出 DM INT 范围，用 BIGINT 承载
+                return column.isUnsigned() ? "BIGINT" : "INT";
             case "bigint":
-                return column.isUnsigned() ? "NUMBER(20)" : "NUMBER(19)";
+                // 与 PG/SQL Server 一致：无符号 bigint 也映射为 64 位整型，
+                // 超过 2^63-1 的值需要改用 NUMBER(20) 并自行处理外键。
+                return "BIGINT";
             case "decimal":
             case "numeric":
                 return "NUMBER(" + Math.max(1, precision) + "," + scale + ")";
@@ -181,7 +186,7 @@ public final class DmDialect extends AbstractDialect {
             case "multilinestring":
             case "multipolygon":
             case "geometrycollection":
-                return "BLOB";
+                return options.geometryAsText ? "CLOB" : "BLOB";
             case "date":
                 return "DATE";
             case "datetime":
@@ -272,6 +277,100 @@ public final class DmDialect extends AbstractDialect {
     @Override
     public String binaryLiteral(byte[] data) {
         return "HEXTORAW('" + hex(data) + "')";
+    }
+
+    /**
+     * DM 单条 SQL 字面量上限约 65535 字符（HEXTORAW 里一个字节占两个字符），超过会报
+     * {@code [-6108] String truncated}。geometry / BLOB 的 WKB 很容易超过这个长度，
+     * 所以超限的行改用 PL/SQL + DBMS_LOB.WRITEAPPEND 分块写入。
+     */
+    private static final int BINARY_CHUNK = 16_000;
+    private static final int TEXT_CHUNK = 4_000;
+
+    @Override
+    public boolean needsLobRow(List<Object> values, List<ColumnMeta> columns) {
+        for (int i = 0; i < values.size(); i++) {
+            Object value = values.get(i);
+            ColumnMeta column = columns.get(i);
+            if (value instanceof byte[] bytes && column.isBinary() && bytes.length > BINARY_CHUNK) {
+                return true;
+            }
+            if (value instanceof String text && text.length() > TEXT_CHUNK) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    @Override
+    public String lobRowScript(String qualifiedName, List<ColumnMeta> columns, List<Object> values) {
+        StringBuilder declare = new StringBuilder("DECLARE\n");
+        StringBuilder insertColumns = new StringBuilder();
+        StringBuilder insertValues = new StringBuilder();
+        StringBuilder returning = new StringBuilder();
+        List<String> into = new ArrayList<>();
+        record Lob(int index, String variable, boolean binary) {
+        }
+        List<Lob> lobs = new ArrayList<>();
+        int varNo = 0;
+
+        for (int i = 0; i < columns.size(); i++) {
+            ColumnMeta column = columns.get(i);
+            Object value = values.get(i);
+            if (i > 0) {
+                insertColumns.append(", ");
+                insertValues.append(", ");
+            }
+            insertColumns.append(quote(column.name));
+            boolean large = value instanceof byte[] bytes && column.isBinary() && bytes.length > BINARY_CHUNK
+                    || value instanceof String text && text.length() > TEXT_CHUNK;
+            if (large) {
+                varNo++;
+                String variable = "v" + varNo;
+                boolean binary = column.isBinary();
+                declare.append("  ").append(variable).append(' ').append(binary ? "BLOB" : "CLOB").append(";\n");
+                insertValues.append(binary ? "EMPTY_BLOB()" : "EMPTY_CLOB()");
+                if (returning.length() > 0) {
+                    returning.append(", ");
+                }
+                returning.append(quote(column.name));
+                into.add(variable);
+                lobs.add(new Lob(i, variable, binary));
+            } else {
+                insertValues.append(literal(value, column));
+            }
+        }
+
+        StringBuilder sb = new StringBuilder();
+        sb.append(declare).append("BEGIN\n");
+        sb.append("  INSERT INTO ").append(qualifiedName)
+                .append(" (").append(insertColumns).append(") VALUES (").append(insertValues).append(')');
+        if (!lobs.isEmpty()) {
+            sb.append(" RETURNING ").append(returning).append(" INTO ").append(String.join(", ", into));
+        }
+        sb.append(";\n");
+        for (Lob lob : lobs) {
+            Object value = values.get(lob.index());
+            if (lob.binary()) {
+                byte[] bytes = (byte[]) value;
+                for (int offset = 0; offset < bytes.length; offset += BINARY_CHUNK) {
+                    int length = Math.min(BINARY_CHUNK, bytes.length - offset);
+                    byte[] chunk = new byte[length];
+                    System.arraycopy(bytes, offset, chunk, 0, length);
+                    sb.append("  DBMS_LOB.WRITEAPPEND(").append(lob.variable()).append(", ")
+                            .append(length).append(", HEXTORAW('").append(hex(chunk)).append("'));\n");
+                }
+            } else {
+                String text = (String) value;
+                for (int offset = 0; offset < text.length(); offset += TEXT_CHUNK) {
+                    String chunk = text.substring(offset, Math.min(text.length(), offset + TEXT_CHUNK));
+                    sb.append("  DBMS_LOB.WRITEAPPEND(").append(lob.variable()).append(", ")
+                            .append(chunk.length()).append(", '").append(escapeQuotes(chunk)).append("');\n");
+                }
+            }
+        }
+        sb.append("END;\n/\n");
+        return sb.toString();
     }
 
     @Override

@@ -21,4 +21,10 @@ public class OutputOptions {
      * 目标为 DM 时通常需要设成 {@code gbk}。
      */
     public String encoding = "UTF-8";
+    /**
+     * 是否在脚本开头写 UTF-8 BOM。达梦的 disql 只有看到 BOM 才会按 UTF-8 解析脚本，
+     * 否则按 GBK 解释并把中文后面的引号吞掉（{@code [-70037] String not integrated}）。
+     * null 表示自动：目标方言为 dm 且编码是 UTF-8 时写 BOM，其它情况不写。
+     */
+    public Boolean bom;
 }

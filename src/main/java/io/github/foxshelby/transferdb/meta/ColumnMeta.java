@@ -76,6 +76,33 @@ public final class ColumnMeta {
         };
     }
 
+    /** MySQL 的空间类型（geometry / point / linestring / ...）。 */
+    public boolean isGeometry() {
+        return switch (type()) {
+            case "geometry", "point", "linestring", "polygon", "multipoint",
+                 "multilinestring", "multipolygon", "geometrycollection" -> true;
+            default -> false;
+        };
+    }
+
+    /**
+     * 以 WKT 文本读取几何列时使用的副本：让读取和字面量生成按字符串处理，
+     * 同时不改动 DDL 使用的原始元数据（列类型仍由方言按 geometryAsText 决定）。
+     */
+    public ColumnMeta asTextColumn() {
+        ColumnMeta copy = new ColumnMeta();
+        copy.name = name;
+        copy.dataType = "longtext";
+        copy.columnType = "longtext";
+        copy.nullable = nullable;
+        copy.defaultValue = defaultValue;
+        copy.extra = extra;
+        copy.comment = comment;
+        copy.generationExpression = generationExpression;
+        copy.columnKey = columnKey;
+        return copy;
+    }
+
     public boolean isTemporal() {
         return switch (type()) {
             case "date", "datetime", "timestamp", "time" -> true;
