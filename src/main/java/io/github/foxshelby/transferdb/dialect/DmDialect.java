@@ -159,9 +159,12 @@ public final class DmDialect extends AbstractDialect {
             case "bit":
                 return "NUMBER(20)";
             case "char":
-                return charLength > 8000 ? "CLOB" : "CHAR(" + charLength + ")";
+                // DM 的 CHAR(n CHAR) 限定符不生效（实测仍按字节），且 LENGTH_IN_CHAR=0 的实例上
+                // VARCHAR(n) 按字节计，中文很容易超长（[-6169] Column ... out of length）。
+                // 统一用 VARCHAR(n CHAR) 显式声明按字符计，两种实例都能正确存中文。
+                return charLength > 8000 ? "CLOB" : "VARCHAR(" + charLength + " CHAR)";
             case "varchar":
-                return charLength > 8000 ? "CLOB" : "VARCHAR(" + charLength + ")";
+                return charLength > 8000 ? "CLOB" : "VARCHAR(" + charLength + " CHAR)";
             case "tinytext":
             case "text":
             case "mediumtext":
@@ -170,7 +173,7 @@ public final class DmDialect extends AbstractDialect {
                 return "CLOB";
             case "enum":
             case "set":
-                return "VARCHAR(" + charLength + ")";
+                return "VARCHAR(" + charLength + " CHAR)";
             case "binary":
             case "varbinary":
                 return charLength > 2000 ? "BLOB" : "RAW(" + charLength + ")";
@@ -364,13 +367,46 @@ public final class DmDialect extends AbstractDialect {
                 String text = (String) value;
                 for (int offset = 0; offset < text.length(); offset += TEXT_CHUNK) {
                     String chunk = text.substring(offset, Math.min(text.length(), offset + TEXT_CHUNK));
+                    // 字面量里的 \r\n 会被 DM 归一成一个换行，WRITEAPPEND 的字符数就对不上
+                    // （[-6835] The data in the buffer is not enough）；用 CHR() 拼出来可原样保留。
                     sb.append("  DBMS_LOB.WRITEAPPEND(").append(lob.variable()).append(", ")
-                            .append(chunk.length()).append(", '").append(escapeQuotes(chunk)).append("');\n");
+                            .append(chunk.length()).append(", ").append(textExpression(chunk)).append(");\n");
                 }
             }
         }
         sb.append("END;\n/\n");
         return sb.toString();
+    }
+
+    /** 把含换行的文本拼成 DM 表达式：换行处用 CHR(13)/CHR(10) 连接，避免字面量归一化。 */
+    private static String textExpression(String text) {
+        StringBuilder expression = new StringBuilder();
+        StringBuilder literal = new StringBuilder();
+        for (int i = 0; i < text.length(); i++) {
+            char ch = text.charAt(i);
+            if (ch == '\r' || ch == '\n') {
+                if (literal.length() > 0) {
+                    if (expression.length() > 0) {
+                        expression.append("||");
+                    }
+                    expression.append('\'').append(escapeQuotes(literal.toString())).append('\'');
+                    literal.setLength(0);
+                }
+                if (expression.length() > 0) {
+                    expression.append("||");
+                }
+                expression.append(ch == '\r' ? "CHR(13)" : "CHR(10)");
+            } else {
+                literal.append(ch);
+            }
+        }
+        if (literal.length() > 0) {
+            if (expression.length() > 0) {
+                expression.append("||");
+            }
+            expression.append('\'').append(escapeQuotes(literal.toString())).append('\'');
+        }
+        return expression.length() == 0 ? "''" : expression.toString();
     }
 
     @Override
@@ -385,6 +421,8 @@ public final class DmDialect extends AbstractDialect {
 
     @Override
     public String preamble(ExportRequest request) {
-        return "";
+        // 数据里常有 &（HTML 实体、URL 参数），disql 默认把 & 当成替换变量并弹出交互式输入，
+        // 导入会卡在 "input xxx value:" 导致后续数据一条都没写进去。
+        return "SET DEFINE OFF;";
     }
 }

@@ -330,6 +330,7 @@ public final class ExportService {
                 continue;
             }
             boolean identityInsert = meta.hasAutoIncrement && dialect.supportsIdentityInsert()
+                    && req.ddl.includeAutoIncrement
                     && columns.stream().anyMatch(ColumnMeta::isAutoIncrement);
             if (identityInsert) {
                 sql.statement(dialect.identityInsertOn(qualified));

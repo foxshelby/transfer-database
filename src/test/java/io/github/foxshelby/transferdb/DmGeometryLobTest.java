@@ -65,4 +65,18 @@ class DmGeometryLobTest {
         // DM8 没有原生 geometry 类型，BLOB 是唯一可落库的容器
         assertTrue(Dialects.get("dm").columnType(geometryColumn(), new DdlOptions()).equals("BLOB"));
     }
+
+    @Test
+    void lobRowScriptEncodesNewlinesAsChr() {
+        // DM 会把字面量里的 \r\n 归一成一个换行，导致 WRITEAPPEND 的字符数对不上（-6835）
+        ColumnMeta id = SampleTables.column("id", "int", "int(11)", 0, 10, 0);
+        ColumnMeta note = SampleTables.column("note", "longtext", "longtext", 0, 0, 0);
+        String text = "line1\r\nline2\r\n".repeat(400);
+        String script = Dialects.get("dm").lobRowScript("T", List.of(id, note), List.of(1, text));
+
+        assertTrue(script.contains("CHR(13)"), script);
+        assertTrue(script.contains("CHR(10)"), script);
+        assertTrue(script.contains("'line1'"), script);
+        assertTrue(!script.contains("line1\r\nline2"), "字面量不应再带原始 CRLF");
+    }
 }
